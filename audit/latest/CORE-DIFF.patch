@@ -1,0 +1,3147 @@
+diff --git a/deploy/crontab b/deploy/crontab
+index 464a147..c09d29c 100644
+--- a/deploy/crontab
++++ b/deploy/crontab
+@@ -42,3 +42,7 @@
+ #    保留到点强制清理。请求路径上也有惰性小批（30s 节流），但有流量才跑；
+ #    不配这条的话，夜间挂断的用户原文可能一直躺到第二天 04:20 的清理任务。
+ */10 * * * * cd $APP && $NODE scripts/call-purge-sweep.mjs --limit=50 >> $APP/logs/call-purge.log 2>&1
++
++# 6) 每 10 分钟恢复聊天记忆提取任务（S-03）：独立扫描 pending/租约过期任务，有批次上限、重试上限和死信处理。
++#    服务启动时还有一次小批量恢复（instrumentation.ts）；这条定时任务兜底服务未重启时的遗留。
++*/10 * * * * cd $APP && $NODE scripts/extract-sweep.mjs --limit=50 >> $APP/logs/extract-sweep.log 2>&1
+diff --git a/instrumentation.ts b/instrumentation.ts
+index ebee440..b2cc31a 100644
+--- a/instrumentation.ts
++++ b/instrumentation.ts
+@@ -38,6 +38,12 @@ export async function register() {
+       // 日志里不写演示口令明文（P1-05）：账号名可公开，口令只留在开发文档里
+       if (r.seeded) console.log('[micro-chat] 已灌入演示数据（开发/显式开启环境，账号 demo）');
+       else if (r.reason) console.log(`[micro-chat] 演示数据未灌入：${r.reason}`);
++      // S-03：启动时小批量恢复提取任务（构建期/单测导入不会走到这里；函数内部还会再校验 NEXT_PHASE）
++      const { startupExtractRecovery } = await import('@/lib/extract-tasks');
++      const rec = startupExtractRecovery({ limit: 10 });
++      if (rec.ran && (rec.scanned || rec.dead)) {
++        console.log(`[micro-chat] 启动恢复提取任务：scanned=${rec.scanned} done=${rec.done} pending=${rec.pending} dead=${rec.dead} skipped=${rec.skipped}`);
++      }
+     } catch (e) {
+       const { redactSecretText } = await import('@/lib/errors');
+       console.error('[micro-chat] 启动初始化失败', redactSecretText(e instanceof Error ? (e.stack ?? e.message) : String(e)).slice(0, 800));
+diff --git a/lib/call-summary.ts b/lib/call-summary.ts
+index ead0344..3a36d31 100644
+--- a/lib/call-summary.ts
++++ b/lib/call-summary.ts
+@@ -15,7 +15,18 @@ import fs from 'node:fs';
+ import path from 'node:path';
+ import { config } from './config';
+ import { newId } from './crypto';
+-import { all, get, nowIso, queueCleanup, run, tx } from './db';
++import { all, get, insertMemoryMapping, nowIso, queueCleanup, run, tx } from './db';
++import {
++  claimExtractTask,
++  clearExtractTaskPayloadForConversation,
++  commitExtractTask,
++  enqueueExtractTask,
++  failExtractTask,
++  getExtractTaskBySource,
++  LeaseLostError,
++  sweepExtractTasks,
++  type ExtractTaskRow,
++} from './extract-tasks';
+ import { getLlm } from './providers';
+ import type { CallRowFull } from './call-billing';
+ import { extractMock as extractMockPure, parseSummaryOutput as parseSummaryOutputPure, type ParsedSummary } from './call-summary-parse';
+@@ -94,22 +105,65 @@ function transcriptOf(conversationId: string): { text: string; turns: number } {
+   return { text: parts.join('\n'), turns };
+ }
+ 
+-async function generateSummary(row: CallRowFull): Promise<void> {
+-  const { text: transcript, turns } = transcriptOf(row.conversation_id);
++/**
++ * 为已结束通话幂等入队 call_summary 任务（唯一键 call_summary + call_session.id）。
++ * 摘要已经终态（done/none）或通话仍在进行时不建任务。
++ */
++function ensureCallSummaryTask(callId: string): ExtractTaskRow | null {
++  const row = get(`SELECT * FROM call_session WHERE id=?`, callId) as unknown as CallRowFull | undefined;
++  if (!row || row.status === 'active') return null;
++  if (row.summary_status === 'done' || row.summary_status === 'none') return null;
++  enqueueExtractTask({
++    id: `task_call_${callId}`,
++    userId: row.user_id,
++    avatarId: row.avatar_id,
++    conversationId: row.conversation_id,
++    callId,
++    taskType: 'call_summary',
++    sourceRef: callId,
++    origin: 'call_summary',
++    maxAttempts: Math.max(1, Math.trunc(config.call.summaryMaxAttempts)),
++    attempts: Math.max(0, Math.trunc(Number(row.summary_attempts ?? 0))),
++  });
++  const task = getExtractTaskBySource('call_summary', callId);
++  // 任务已因重试耗尽进入 dead，但旧字段还停在 pending：同步成 failed，清理判定才能按次数耗尽收尾
++  if (task && task.status === 'dead' && row.summary_status === 'pending') {
++    run(
++      `UPDATE call_session SET summary_status='failed', summary_attempts=MAX(summary_attempts, ?) WHERE id=? AND summary_status IN ('pending','failed')`,
++      Math.max(1, Math.trunc(Number(task.max_attempts))),
++      callId,
++    );
++  }
++  return task ?? null;
++}
++
++/**
++ * 执行一次通话摘要任务：认领（租约+代际号）→ 模型调用（事务外）→ 校验 token + 写记忆 + call_session/任务标记 done（同一事务）。
++ * 失败按 lease_token 守卫回写 pending/dead；旧代际迟到提交会被守卫拒绝（整笔回滚、零记忆写入）。
++ */
++async function processCallSummaryTask(callId: string): Promise<'done' | 'pending' | 'dead' | 'skipped'> {
++  const task = ensureCallSummaryTask(callId);
++  if (!task) return 'skipped';
++  const claimed = claimExtractTask(task.id);
++  if (!claimed) return 'skipped';
++  const { token } = claimed;
++  const row = get(`SELECT * FROM call_session WHERE id=?`, callId) as unknown as CallRowFull | undefined;
+   try {
++    if (!row || row.status === 'active') throw new Error('call not settled');
++    const { text: transcript } = transcriptOf(row.conversation_id);
+     if (!transcript.trim()) throw new Error('empty transcript');
+     const parsed = await callSummaryLlm(transcript, row);
+-    const done = tx(() => {
++    commitExtractTask(task.id, token, () => {
+       const changed = run(
+         `UPDATE call_session SET summary_text=?, summary_status='done', summary_attempts=summary_attempts+1
+-          WHERE id=? AND summary_status='pending'`,
++          WHERE id=? AND summary_status IN ('pending','failed')`,
+         parsed.summary || null,
+         row.id,
+       );
+-      if (changed.changes !== 1) return false;
++      if (changed.changes !== 1) return;
+       // 记忆必须关联本人与本人的数字人；条数上限沿用现有回忆额度
+       const av = get(`SELECT id FROM avatar_profile WHERE id=? AND user_id=?`, row.avatar_id, row.user_id) as { id: string } | undefined;
+-      if (!av) return true;
++      if (!av) return;
+       for (let i = 0; i < parsed.memories.length; i++) {
+         const content = String(parsed.memories[i] ?? '').slice(0, 150);
+         if (!content) continue;
+@@ -117,13 +171,14 @@ async function generateSummary(row: CallRowFull): Promise<void> {
+         if (Number(cnt?.n ?? 0) >= config.limits.memoryItems) break;
+         const dedup = `call:${row.id}:m:${i}`;
+         const ts = nowIso();
++        const mid = newId();
+         // 摘要是模型从录音里归纳出来的，用户没逐字确认过：source 记 ai_extract、origin 记 call_summary，
+         // 「我的回忆」列表与提示词都会照这个来源如实标注（2026-12-24 整改，只读审核 A4）。
+-        run(
++        const ins = run(
+           `INSERT OR IGNORE INTO memory_item
+              (id, user_id, avatar_id, content, source, occurred_at, category, tags, follow_status, origin, dedup_key, created_at, updated_at)
+            VALUES (?,?,?,?,'ai_extract',NULL,NULL,?,'pending','call_summary',?,?,?)`,
+-          newId(),
++          mid,
+           row.user_id,
+           av.id,
+           content,
+@@ -132,20 +187,39 @@ async function generateSummary(row: CallRowFull): Promise<void> {
+           ts,
+           ts,
+         );
++        // m2-16：只有真正落库的新行才写归属映射（任务作用域已绑定该用户名下数字人）
++        if (Number(ins.changes) === 1) {
++          insertMemoryMapping({
++            userId: row.user_id,
++            targetMemoryId: mid,
++            scopeKind: 'avatar',
++            avatarId: av.id,
++            status: 'auto_confirmed',
++            evidenceType: 'call_summary_avatar_scope',
++            evidenceRef: row.id,
++            confidence: 1,
++            reason: '通话摘要任务作用域绑定该用户名下的数字人',
++          });
++        }
+       }
+-      return true;
+     });
+-    if (!done) return;
++    return 'done';
+   } catch (e) {
+-    try {
+-      run(
+-        `UPDATE call_session SET summary_status='failed', summary_attempts=summary_attempts+1 WHERE id=? AND summary_status='pending'`,
+-        row.id,
+-      );
+-    } catch {
+-      /* ignore */
++    if (e instanceof LeaseLostError) return 'skipped';
++    const st = failExtractTask(task.id, token, e);
++    // 旧代际（lost）不得再改 call_session，避免迟到失败污染新租约持有者的计数
++    if (st !== 'lost') {
++      try {
++        run(
++          `UPDATE call_session SET summary_status='failed', summary_attempts=summary_attempts+1 WHERE id=? AND summary_status IN ('pending','failed')`,
++          callId,
++        );
++      } catch {
++        /* ignore */
++      }
+     }
+-    console.warn(`[micro-chat] 通话摘要生成失败 call=${row.id}：${(e as Error).message.slice(0, 120)}`);
++    console.warn(`[micro-chat] 通话摘要生成失败 call=${callId}：${(e as Error).message.slice(0, 120)}`);
++    return st === 'dead' ? 'dead' : st === 'lost' ? 'skipped' : 'pending';
+   }
+ }
+ 
+@@ -176,17 +250,33 @@ function setCallPurge(callId: string, status: CallPurgeStatus, purgedAt: string
+ }
+ 
+ /**
+- * 认领一次摘要补偿：failed → pending 用条件 UPDATE 抢占，
+- * 多实例/重复触发时只有一个赢家能重跑，另一个直接落回队列判定（不重复烧上游调用、不重复写记忆）。
++ * 结算提交后的异步收尾入口：幂等、可重入。
++ * 摘要工作由 memory_extract_task 驱动（认领/租约/lease_token/有限重试）；
++ * 只有摘要走到终态（成功，或本来就不需要，或重试耗尽/超宽限）才清理临时原文，否则标 deferred 留给补偿队列。
+  */
+-function claimSummaryRetry(callId: string, maxAttempts: number): boolean {
+-  const r = run(
+-    `UPDATE call_session SET summary_status='pending'
+-      WHERE id=? AND summary_status='failed' AND summary_attempts < ?`,
+-    callId,
+-    Math.max(1, Math.trunc(maxAttempts)),
+-  );
+-  return Number(r.changes) === 1;
++export async function afterCallSettled(callId: string): Promise<void> {
++  if (inflight.has(callId)) return;
++  inflight.add(callId);
++  try {
++    let row = get(`SELECT * FROM call_session WHERE id=?`, callId) as unknown as CallRowFull | undefined;
++    if (!row || row.status === 'active') return;
++    let decision = decideCallPurge(row, callPurgeOpts());
++    if (decision.action === 'retry') {
++      // 任务表里的原子认领保证同一时刻只有一个有效租约持有者；没抢到/还没到退避时间时本轮不动原文
++      await processCallSummaryTask(callId);
++      row = get(`SELECT * FROM call_session WHERE id=?`, callId) as unknown as CallRowFull | undefined;
++      if (!row) return;
++      decision = decideCallPurge(row, callPurgeOpts());
++    }
++    if (decision.action === 'purge') {
++      purgeCallConversation(callId, { force: true, purgeStatus: decision.purgeStatus });
++      return;
++    }
++    // 仍然 pending/failed（本轮重跑又失败或退避中）：留在队列里，绝不在摘要没落地时删原文
++    if (decision.action === 'retry' && String(row.purge_status ?? '') !== 'deferred') setCallPurge(callId, 'deferred', null);
++  } finally {
++    inflight.delete(callId);
++  }
+ }
+ 
+ /** 清理通话临时对话与录音/合成素材：幂等，可被结算后、状态查询或补偿任务重复调用 */
+@@ -229,6 +319,8 @@ export function purgeCallConversation(callId: string, opts: { force?: boolean; p
+     }
+   }
+   tx(() => {
++    // S-05：通话临时对话被清理/用户删除时，同步清掉关联提取任务里保存的原话
++    clearExtractTaskPayloadForConversation(convId);
+     run(`DELETE FROM message WHERE conversation_id=?`, convId);
+     run(`DELETE FROM conversation WHERE id=? AND user_id=?`, convId, row.user_id);
+   });
+@@ -237,41 +329,6 @@ export function purgeCallConversation(callId: string, opts: { force?: boolean; p
+   return true;
+ }
+ 
+-/**
+- * 结算提交后的异步收尾入口：幂等、可重入。
+- * summary pending → 生成摘要+记忆；failed 且还在宽限期/次数内 → 认领一次补偿重试；
+- * 只有摘要走到终态（成功，或本来就不需要）才清理临时原文，否则标 deferred 留给补偿队列。
+- */
+-export async function afterCallSettled(callId: string): Promise<void> {
+-  if (inflight.has(callId)) return;
+-  inflight.add(callId);
+-  try {
+-    let row = get(`SELECT * FROM call_session WHERE id=?`, callId) as unknown as CallRowFull | undefined;
+-    if (!row || row.status === 'active') return;
+-    const opts = callPurgeOpts();
+-    let decision = decideCallPurge(row, opts);
+-    if (decision.action === 'retry') {
+-      // 只有把 failed 抢成 pending 的那次才真的重跑上游；抢不到说明另一个实例/请求正在跑，本轮不动原文
+-      const claimed = row.summary_status === 'failed' ? claimSummaryRetry(callId, opts.maxAttempts) : true;
+-      if (claimed) {
+-        row = get(`SELECT * FROM call_session WHERE id=?`, callId) as unknown as CallRowFull | undefined;
+-        if (row && row.summary_status === 'pending') await generateSummary(row);
+-        row = get(`SELECT * FROM call_session WHERE id=?`, callId) as unknown as CallRowFull | undefined;
+-        if (!row) return;
+-        decision = decideCallPurge(row, callPurgeOpts());
+-      }
+-    }
+-    if (decision.action === 'purge') {
+-      purgeCallConversation(callId, { force: true, purgeStatus: decision.purgeStatus });
+-      return;
+-    }
+-    // 仍然 pending/failed（本轮重跑又失败）：留在队列里，绝不在摘要没落地时删原文
+-    if (decision.action === 'retry' && String(row.purge_status ?? '') !== 'deferred') setCallPurge(callId, 'deferred', null);
+-  } finally {
+-    inflight.delete(callId);
+-  }
+-}
+-
+ /** 状态查询/心跳时顺手触发未完成的收尾（服务重启后摘要 pending 或原文未清理的恢复） */
+ export function resumeCallPostProcess(callId: string): void {
+   const row = get(`SELECT * FROM call_session WHERE id=?`, callId) as unknown as CallRowFull | undefined;
+@@ -298,6 +355,12 @@ export function sweepCallPurgeQueue(
+   const throttle = Math.max(0, Math.trunc(opts.throttleMs ?? 0));
+   if (throttle > 0 && nowMs - lastQueueSweep < throttle) return out;
+   lastQueueSweep = nowMs;
++  // 顺带恢复聊天提取任务（租约过期的重领/耗尽置 dead）；与通话队列共用同一节流窗口
++  try {
++    sweepExtractTasks({ limit: 5 });
++  } catch (e) {
++    console.warn('[micro-chat] chat extract sweep failed', (e as Error).message.slice(0, 120));
++  }
+   const limit = Math.min(200, Math.max(1, Math.trunc(opts.limit ?? 20)));
+   const rows = all(
+     `SELECT * FROM call_session
+diff --git a/lib/extract-tasks.ts b/lib/extract-tasks.ts
+new file mode 100644
+index 0000000..050c12d
+--- /dev/null
++++ b/lib/extract-tasks.ts
+@@ -0,0 +1,488 @@
++/**
++ * 记忆提取任务（阶段3第2项前置之后 · 上线前维修）：
++ *   把聊天自动整理（chat_extract）与通话摘要（call_summary）的异步工作收口到持久化任务表
++ *   memory_extract_task，提供：唯一键幂等入队、原子认领、lease_token 代际号、租约过期接管、
++ *   有限重试与 dead 死信、失败退避、以及「校验 token + 写记忆 + 标记 done」同一事务提交。
++ *
++ * 设计不变量（对应前置报告 C 节）：
++ *   1) UNIQUE(task_type, source_ref)：同一来源只建一个任务；
++ *   2) 认领是单条条件 UPDATE（BEGIN IMMEDIATE 下），多进程同时认领只有一个 changes=1；
++ *   3) 每次认领 lease_token + 1、attempts + 1，并写入 lease_expires_at；
++ *   4) 提交 / 失败回写全部带 WHERE lease_token=? 守卫；旧代际（迟到的旧进程）永远改不动新状态；
++ *   5) 提交事务里先守卫 UPDATE ... SET status='done'，不命中就抛 LeaseLostError 整笔回滚，一条记忆都不写；
++ *   6) 记忆写入仍走 models.insertMemory 唯一入口，ux_memory_dedup 二次兜底；
++ *   7) 终态 done/dead 时清空 payload_json（不给长期库留用户原文），失败只留截断后的 last_error。
++ */
++import { newId } from './crypto';
++import { all, get, nowIso, run, tx } from './db';
++import { config } from './config';
++import { AppError } from './errors';
++import { countMemories, insertMemory } from './models';
++import { EXTRACT_ORIGIN, EXTRACT_PER_TURN, extractChatNotes, noteDedupKey } from './yiban-memory';
++
++export type ExtractTaskType = 'chat_extract' | 'call_summary';
++export type ExtractTaskStatus = 'pending' | 'leased' | 'done' | 'dead';
++
++export type ExtractTaskRow = {
++  id: string;
++  user_id: string;
++  avatar_id: string | null;
++  conversation_id: string | null;
++  call_id: string | null;
++  task_type: ExtractTaskType;
++  source_ref: string;
++  origin: string;
++  payload_json: string | null;
++  status: ExtractTaskStatus;
++  attempts: number;
++  max_attempts: number;
++  lease_token: number;
++  lease_owner: string | null;
++  lease_expires_at: string | null;
++  next_run_at: string;
++  last_error: string | null;
++  created_at: string;
++  updated_at: string;
++  finished_at: string | null;
++};
++
++export class LeaseLostError extends Error {
++  constructor(taskId: string) {
++    super(`extract task lease lost: ${taskId}`);
++    this.name = 'LeaseLostError';
++  }
++}
++
++/** 允许被显式跳过并计数的业务冲突；临时故障走有限重试，永久性错误直接死信，租约丢失返回 lost。 */
++export type ExtractBusinessSkip = 'not_found' | 'duplicate' | 'limit';
++export type ExtractErrorClass = 'lease_lost' | 'business_not_found' | 'business_duplicate' | 'business_limit' | 'transient' | 'permanent';
++
++/** 任务异常分类（S-01）：只按错误类型/错误码/已知 SQLite 文案判断，不根据错误正文猜业务。 */
++export function classifyExtractError(error: unknown): ExtractErrorClass {
++  if (error instanceof LeaseLostError) return 'lease_lost';
++  if (error instanceof AppError) {
++    if (error.code === 'NOT_FOUND') return 'business_not_found';
++    if (error.code === 'IDEMPOTENCY_CONFLICT') return 'business_duplicate';
++    if (error.code === 'VALIDATION_FAILED' && error.details?.some((d) => d.issue === 'memory_limit')) return 'business_limit';
++    if (error.code === 'VALIDATION_FAILED' || error.code === 'FORBIDDEN' || error.code === 'UNAUTHORIZED') return 'permanent';
++  }
++  const msg = String((error as Error)?.message ?? error ?? '');
++  const code = String((error as { code?: unknown })?.code ?? '');
++  if (/UNIQUE constraint failed:\s*memory_item\b/i.test(msg)) return 'business_duplicate';
++  if (error instanceof SyntaxError || error instanceof TypeError) return 'permanent';
++  if (/SQLITE_(BUSY|LOCKED|IOERR|FULL|PROTOCOL)|SQLITE_BUSY|database (table )?is locked/i.test(`${code} ${msg}`)) return 'transient';
++  // 未识别的异常按“临时故障”处理，但仍受 max_attempts 上限约束（耗尽即 dead），绝不无限重试
++  return 'transient';
++}
++
++export type ChatExtractResult = {
++  status: 'done' | 'pending' | 'dead' | 'skipped';
++  inserted: number;
++  business_skips: { not_found: number; duplicate: number; limit: number };
++  error_kind?: ExtractErrorClass | 'lost' | 'none';
++  error?: string;
++  reason?: 'not_claimed' | 'lease_lost' | 'done' | 'pending' | 'dead';
++};
++
++/** 租约时长：必须覆盖单次模型调用超时 + 余量；测试可用 YIBAN_EXTRACT_LEASE_MS 压缩到毫秒级 */
++export function leaseTtlMs(): number {
++  const n = Number(process.env.YIBAN_EXTRACT_LEASE_MS ?? '');
++  if (Number.isFinite(n) && n > 0) return Math.max(10, Math.trunc(n));
++  return 120_000;
++}
++
++function retryBaseMs(): number {
++  const n = Number(process.env.YIBAN_EXTRACT_RETRY_BASE_MS ?? '');
++  if (Number.isFinite(n) && n >= 0) return Math.max(0, Math.trunc(n));
++  return 5_000;
++}
++
++function retryCapMs(): number {
++  const n = Number(process.env.YIBAN_EXTRACT_RETRY_CAP_MS ?? '');
++  if (Number.isFinite(n) && n > 0) return Math.max(1, Math.trunc(n));
++  return 300_000;
++}
++
++const WORKER_ID = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
++
++/** 单条任务状态（只按 id；调用方必须自己保证 id 来自归属校验后的入队/扫描） */
++export function getExtractTask(id: string): ExtractTaskRow | undefined {
++  return get(`SELECT * FROM memory_extract_task WHERE id=?`, id) as unknown as ExtractTaskRow | undefined;
++}
++
++export function getExtractTaskBySource(taskType: ExtractTaskType, sourceRef: string): ExtractTaskRow | undefined {
++  return get(`SELECT * FROM memory_extract_task WHERE task_type=? AND source_ref=?`, taskType, sourceRef) as unknown as ExtractTaskRow | undefined;
++}
++
++/** 幂等入队：UNIQUE(task_type, source_ref) + INSERT OR IGNORE；重复触发不产生第二个任务 */
++export function enqueueExtractTask(input: {
++  userId: string;
++  avatarId: string | null;
++  conversationId?: string | null;
++  callId?: string | null;
++  taskType: ExtractTaskType;
++  sourceRef: string;
++  origin: string;
++  payload?: unknown;
++  maxAttempts?: number;
++  /** 测试/恢复场景可指定已有 attempts（历史回填用） */
++  attempts?: number;
++  nextRunAt?: string;
++  id?: string;
++}): { id: string; created: boolean } {
++  const ts = nowIso();
++  const id = input.id ?? newId();
++  const payload = input.payload === undefined ? null : JSON.stringify(input.payload).slice(0, 16_000);
++  const r = run(
++    `INSERT OR IGNORE INTO memory_extract_task
++       (id, user_id, avatar_id, conversation_id, call_id, task_type, source_ref, origin, payload_json,
++        status, attempts, max_attempts, lease_token, next_run_at, created_at, updated_at)
++     VALUES (?,?,?,?,?,?,?,?,?, 'pending', ?, ?, 0, ?, ?, ?)`,
++    id,
++    input.userId,
++    input.avatarId,
++    input.conversationId ?? null,
++    input.callId ?? null,
++    input.taskType,
++    input.sourceRef,
++    input.origin,
++    payload,
++    Math.max(0, Math.trunc(input.attempts ?? 0)),
++    Math.max(1, Math.trunc(input.maxAttempts ?? 3)),
++    input.nextRunAt ?? ts,
++    ts,
++    ts,
++  );
++  if (Number(r.changes) === 1) return { id, created: true };
++  const existing = getExtractTaskBySource(input.taskType, input.sourceRef);
++  return { id: existing?.id ?? id, created: false };
++}
++
++/** 原子认领：单条条件 UPDATE；成功返回本次代际号 token 与认领后的任务行，失败 null */
++export function claimExtractTask(
++  taskId: string,
++  opts: { workerId?: string; leaseMs?: number } = {},
++): { id: string; token: number; attempts: number; task: ExtractTaskRow } | null {
++  const ttl = Math.max(10, Math.trunc(opts.leaseMs ?? leaseTtlMs()));
++  const worker = opts.workerId ?? WORKER_ID;
++  return tx(() => {
++    const nowMs = Date.now();
++    const now = new Date(nowMs).toISOString();
++    const until = new Date(nowMs + ttl).toISOString();
++    const r = run(
++      `UPDATE memory_extract_task
++          SET status='leased', lease_token=lease_token+1, lease_owner=?, lease_expires_at=?,
++              attempts=attempts+1, updated_at=?
++        WHERE id=?
++          AND next_run_at<=?
++          AND attempts < max_attempts
++          AND (status='pending' OR (status='leased' AND lease_expires_at IS NOT NULL AND lease_expires_at<=?))`,
++      worker,
++      until,
++      now,
++      taskId,
++      now,
++      now,
++    );
++    if (Number(r.changes) !== 1) return null;
++    const task = getExtractTask(taskId);
++    if (!task || task.status !== 'leased') return null;
++    return { id: taskId, token: Number(task.lease_token), attempts: Number(task.attempts), task };
++  });
++}
++
++/**
++ * 提交事务：先以 lease_token + 租约未过期守卫把任务置 done，再在同一事务里执行 fn（写记忆等）。
++ * 守卫不命中或 fn 抛错 → 整笔回滚（记忆一行都不会落库）。fn 内可继续调用 insertMemory（嵌套 tx 复用外层）。
++ */
++export function commitExtractTask<T>(taskId: string, token: number, fn: () => T): T {
++  return tx(() => {
++    const now = nowIso();
++    const r = run(
++      `UPDATE memory_extract_task
++          SET status='done', lease_owner=NULL, lease_expires_at=NULL, payload_json=NULL,
++              last_error=NULL, finished_at=?, updated_at=?
++        WHERE id=? AND status='leased' AND lease_token=? AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`,
++      now,
++      now,
++      taskId,
++      token,
++      now,
++    );
++    if (Number(r.changes) !== 1) throw new LeaseLostError(taskId);
++    return fn();
++  });
++}
++
++/**
++ * 失败回写：只有仍持有当前 lease_token 的进程能回写（旧代际 changes=0，绝不覆盖新状态）。
++ * attempts 已在认领时 +1；未耗尽 → pending + 指数退避；耗尽 → dead 死信（清空 payload）。
++ */
++export function failExtractTask(taskId: string, token: number, error: unknown, opts: { permanent?: boolean } = {}): ExtractTaskStatus | 'lost' {
++  const msg = String((error as Error)?.message ?? error ?? 'unknown').slice(0, 240);
++  const permanent = opts.permanent === true;
++  return tx(() => {
++    const row = getExtractTask(taskId);
++    if (!row || row.status !== 'leased' || Number(row.lease_token) !== Number(token)) return 'lost';
++    const nowMs = Date.now();
++    const now = new Date(nowMs).toISOString();
++    const attempts = Math.max(0, Number(row.attempts));
++    const maxAttempts = Math.max(1, Number(row.max_attempts));
++    if (permanent || attempts >= maxAttempts) {
++      const r = run(
++        `UPDATE memory_extract_task
++            SET status='dead', lease_owner=NULL, lease_expires_at=NULL, payload_json=NULL,
++                last_error=?, finished_at=?, updated_at=?
++          WHERE id=? AND status='leased' AND lease_token=?`,
++        msg,
++        now,
++        now,
++        taskId,
++        token,
++      );
++      return Number(r.changes) === 1 ? 'dead' : 'lost';
++    }
++    const backoff = Math.min(retryCapMs(), retryBaseMs() * 2 ** Math.max(0, attempts - 1));
++    const next = new Date(nowMs + backoff).toISOString();
++    const r = run(
++      `UPDATE memory_extract_task
++          SET status='pending', next_run_at=?, last_error=?, lease_owner=NULL, lease_expires_at=NULL, updated_at=?
++        WHERE id=? AND status='leased' AND lease_token=?`,
++      next,
++      msg,
++      now,
++      taskId,
++      token,
++    );
++    return Number(r.changes) === 1 ? 'pending' : 'lost';
++  });
++}
++
++/** 把 attempts 已耗尽且不在有效租约中的未终态任务置 dead（扫描器的死信收口） */
++function reapExhaustedTasks(now: string): number {
++  return Number(
++    run(
++      `UPDATE memory_extract_task
++          SET status='dead', lease_owner=NULL, lease_expires_at=NULL, payload_json=NULL,
++              last_error=COALESCE(last_error, 'attempts_exhausted'), finished_at=?, updated_at=?
++        WHERE status IN ('pending','leased')
++          AND attempts >= max_attempts
++          AND (status='pending' OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
++      now,
++      now,
++      now,
++    ).changes,
++  );
++}
++
++export type ChatTaskPayload = { userText: string; known: string[] };
++
++/** 聊天入口用：入队 chat_extract 任务并安排异步执行（唯一键 = assistant message id） */
++export function enqueueChatExtractTask(input: {
++  userId: string;
++  avatarId: string;
++  conversationId: string;
++  assistantMessageId: string;
++  userText: string;
++  known: string[];
++  maxAttempts?: number;
++}): { id: string; created: boolean } {
++  return enqueueExtractTask({
++    userId: input.userId,
++    avatarId: input.avatarId,
++    conversationId: input.conversationId,
++    taskType: 'chat_extract',
++    sourceRef: input.assistantMessageId,
++    origin: EXTRACT_ORIGIN,
++    payload: { userText: input.userText, known: input.known.slice(0, 200) } satisfies ChatTaskPayload,
++    maxAttempts: input.maxAttempts ?? 2,
++  });
++}
++
++/** 执行一条聊天提取任务（详细结果）：认领 → 纯规则计算（事务外）→ 校验 token + 写记忆 + done（同一事务） */
++export function processChatExtractTaskDetailed(taskId: string, opts: { leaseMs?: number } = {}): ChatExtractResult {
++  const empty = () => ({ not_found: 0, duplicate: 0, limit: 0 });
++  const claimed = claimExtractTask(taskId, { leaseMs: opts.leaseMs });
++  if (!claimed) return { status: 'skipped', inserted: 0, business_skips: empty(), error_kind: 'none', reason: 'not_claimed' };
++  const { token, task } = claimed;
++  const committed = { inserted: 0, business_skips: empty() };
++  try {
++    const payload = (task.payload_json ? JSON.parse(task.payload_json) : {}) as Partial<ChatTaskPayload>;
++    if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) throw new TypeError('invalid extract payload');
++    const userText = String(payload.userText ?? '');
++    const known = Array.isArray(payload.known) ? payload.known.map((x) => String(x ?? '')) : [];
++    const notes = userText ? extractChatNotes(userText, known, EXTRACT_PER_TURN) : [];
++    commitExtractTask(taskId, token, () => {
++      for (const n of notes) {
++        if (countMemories(task.user_id, task.avatar_id) >= config.limits.memoryItems) {
++          committed.business_skips.limit += 1;
++          continue;
++        }
++        try {
++          insertMemory({
++            userId: task.user_id,
++            avatarId: task.avatar_id,
++            conversationId: task.conversation_id,
++            content: n.content,
++            category: n.category,
++            tags: n.tags.join(','),
++            followStatus: 'pending',
++            origin: EXTRACT_ORIGIN,
++            dedupKey: noteDedupKey(task.avatar_id ?? '', n.content),
++          });
++          committed.inserted += 1;
++        } catch (e) {
++          const cls = classifyExtractError(e);
++          if (cls === 'business_not_found') {
++            committed.business_skips.not_found += 1;
++            continue;
++          }
++          if (cls === 'business_duplicate') {
++            committed.business_skips.duplicate += 1;
++            continue;
++          }
++          if (cls === 'business_limit') {
++            committed.business_skips.limit += 1;
++            continue;
++          }
++          // 临时故障/永久错误/租约丢失：抛出，让 commitExtractTask 整笔回滚（前面的插入一条都不留）
++          throw e;
++        }
++      }
++    });
++    return { status: 'done', ...committed, error_kind: 'none', reason: 'done' };
++  } catch (e) {
++    const cls = classifyExtractError(e);
++    if (cls === 'lease_lost') {
++      return { status: 'skipped', inserted: 0, business_skips: empty(), error_kind: 'lease_lost', error: String((e as Error)?.message ?? e).slice(0, 240), reason: 'lease_lost' };
++    }
++    const permanent = cls === 'permanent' || cls.startsWith('business_');
++    const st = failExtractTask(taskId, token, e, { permanent });
++    const status: 'done' | 'pending' | 'dead' | 'skipped' = st === 'dead' ? 'dead' : st === 'lost' ? 'skipped' : 'pending';
++    return {
++      status,
++      inserted: 0,
++      business_skips: empty(),
++      error_kind: st === 'lost' ? 'lost' : cls,
++      error: String((e as Error)?.message ?? e).slice(0, 240),
++      reason: status === 'dead' ? 'dead' : status === 'pending' ? 'pending' : 'lease_lost',
++    };
++  }
++}
++
++/** 兼容既有调用：只返回状态字符串；需要插入/业务跳过计数请用 processChatExtractTaskDetailed */
++export function processChatExtractTask(taskId: string, opts: { leaseMs?: number } = {}): 'done' | 'pending' | 'dead' | 'skipped' {
++  return processChatExtractTaskDetailed(taskId, opts).status;
++}
++
++/** 入队后异步唤醒（setTimeout(...,0) 挂在本轮 done 之后；失败只记日志，由扫描器兜底） */
++export function scheduleChatExtractTask(taskId: string): void {
++  setTimeout(() => {
++    try {
++      processChatExtractTask(taskId);
++    } catch (e) {
++      console.warn('[micro-chat] chat extract task failed', (e as Error).message.slice(0, 120));
++    }
++  }, 0);
++}
++
++/**
++ * 恢复扫描：把可运行/租约过期的 chat_extract 任务逐条认领执行；耗尽次数的未终态任务置 dead。
++ * 通话任务由 lib/call-summary.ts 的队列负责（避免循环依赖）。
++ */
++export type SweepExtractResult = {
++  dead: number;
++  scanned: number;
++  done: number;
++  pending: number;
++  skipped: number;
++  inserted: number;
++  business_skips: { not_found: number; duplicate: number; limit: number };
++};
++
++export function sweepExtractTasks(opts: { limit?: number; leaseMs?: number } = {}): SweepExtractResult {
++  const limit = Math.min(200, Math.max(1, Math.trunc(opts.limit ?? 20)));
++  const now = nowIso();
++  const dead = reapExhaustedTasks(now);
++  const rows = all(
++    `SELECT id FROM memory_extract_task
++      WHERE task_type='chat_extract'
++        AND attempts < max_attempts
++        AND next_run_at <= ?
++        AND (status='pending' OR (status='leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?))
++      ORDER BY next_run_at, created_at LIMIT ?`,
++    now,
++    now,
++    limit,
++  ) as { id: string }[];
++  const out: SweepExtractResult = {
++    dead,
++    scanned: rows.length,
++    done: 0,
++    pending: 0,
++    skipped: 0,
++    inserted: 0,
++    business_skips: { not_found: 0, duplicate: 0, limit: 0 },
++  };
++  for (const r of rows) {
++    const res = processChatExtractTaskDetailed(r.id, { leaseMs: opts.leaseMs });
++    out[res.status] += 1;
++    out.inserted += res.inserted;
++    out.business_skips.not_found += res.business_skips.not_found;
++    out.business_skips.duplicate += res.business_skips.duplicate;
++    out.business_skips.limit += res.business_skips.limit;
++  }
++  return out;
++}
++
++export type StartupExtractRecoveryResult =
++  | { ran: false; reason: 'build_or_export' | 'disabled' }
++  | ({ ran: true } & SweepExtractResult);
++
++/** 服务启动时的小批量恢复：只由 instrumentation 显式调用；导入本模块本身零副作用，绝不自动扫描。 */
++export function startupExtractRecovery(opts: { limit?: number; leaseMs?: number; env?: NodeJS.ProcessEnv } = {}): StartupExtractRecoveryResult {
++  const env = opts.env ?? process.env;
++  const phase = String(env.NEXT_PHASE ?? '');
++  if (phase === 'phase-production-build' || phase === 'phase-export') return { ran: false, reason: 'build_or_export' };
++  if (String(env.EXTRACT_STARTUP_RECOVERY ?? '').toLowerCase() === '0' || String(env.EXTRACT_STARTUP_RECOVERY ?? '').toLowerCase() === 'false') {
++    return { ran: false, reason: 'disabled' };
++  }
++  const limit = Math.min(20, Math.max(1, Math.trunc(opts.limit ?? 10)));
++  return { ran: true, ...sweepExtractTasks({ limit, leaseMs: opts.leaseMs }) };
++}
++
++/** 用户删除会话/消息时同步清掉关联任务里的原文；pending/leased 任务会被保留用于重试，仅在数据被删除时清 payload。 */
++export function clearExtractTaskPayloadForConversation(conversationId: string): number {
++  return Number(
++    run(
++      `UPDATE memory_extract_task SET payload_json=NULL, updated_at=? WHERE conversation_id=? AND payload_json IS NOT NULL`,
++      nowIso(),
++      conversationId,
++    ).changes,
++  );
++}
++
++export function clearExtractTaskPayloadForSourceRefs(sourceRefs: string[]): number {
++  const ids = [...new Set(sourceRefs.filter(Boolean))];
++  let n = 0;
++  for (let i = 0; i < ids.length; i += 400) {
++    const chunk = ids.slice(i, i + 400);
++    n += Number(
++      run(
++        `UPDATE memory_extract_task SET payload_json=NULL, updated_at=? WHERE payload_json IS NOT NULL AND source_ref IN (${chunk.map(() => '?').join(',')})`,
++        nowIso(),
++        ...chunk,
++      ).changes,
++    );
++  }
++  return n;
++}
++
++/** 任务计数（可观测/测试用；不含任何正文） */
++export function extractTaskStats(): Record<ExtractTaskStatus, number> {
++  const out: Record<ExtractTaskStatus, number> = { pending: 0, leased: 0, done: 0, dead: 0 };
++  for (const r of all(`SELECT status, COUNT(*) AS n FROM memory_extract_task GROUP BY status`) as { status: ExtractTaskStatus; n: number }[]) {
++    if (r.status in out) out[r.status] = Number(r.n);
++  }
++  return out;
++}
+diff --git a/lib/models.ts b/lib/models.ts
+index 93f563a..a02b1e0 100644
+--- a/lib/models.ts
++++ b/lib/models.ts
+@@ -2,7 +2,7 @@
+  * 业务实体读写：数字人档案、素材、会话、消息、游标。契约 §1、§3.7–§3.12、§3.17–§3.18。
+  */
+ import { newId, sha256 } from './crypto';
+-import { all, get, markAssetDeleted, nowIso, queueCleanup, run, tx } from './db';
++import { all, get, insertMemoryMapping, markAssetDeleted, nowIso, queueCleanup, run, tx } from './db';
+ import { AppError, require } from './errors';
+ import { decodeCursor, encodeCursor } from './http';
+ import { config } from './config';
+@@ -105,6 +105,13 @@ export type MemoryRow = {
+   dedup_key?: string | null;
+   /** m2-13 会话层归属（骨架的 MemoryItem.session_id）。NULL=不绑会话，读取口径与升级前一致 */
+   conversation_id?: string | null;
++  /** m2-16：active=可注入；expired/deleted/revoked 等非 active 一律不进入检索注入 */
++  scope_status?: string | null;
++  /** m2-16：重要性 0-100（默认 0），仅对已通过归属/权限过滤的允许集参与排序 */
++  importance?: number | null;
++  /** m2-16：归属映射状态（列表/详情只读展示；写入侧不会由客户端传入） */
++  mapping_status?: string | null;
++  mapping_reason?: string | null;
+   created_at: string;
+   updated_at: string;
+ };
+@@ -463,15 +470,19 @@ export function openConversation(userId: string, avatarId: string, title?: strin
+  * 绝不碰已有消息的会话。message 表对 conversation 是 ON DELETE CASCADE，所以空判定必须先做。
+  */
+ export function deleteEmptyConversation(userId: string, id: string): boolean {
+-  const row = get(
+-    `SELECT (SELECT COUNT(*) FROM message WHERE conversation_id=?) AS n FROM conversation WHERE id=? AND user_id=?`,
+-    id,
+-    id,
+-    userId,
+-  ) as { n: number } | undefined;
+-  if (!row || row.n > 0) return false;
+-  run(`DELETE FROM conversation WHERE id=? AND user_id=?`, id, userId);
+-  return true;
++  return tx(() => {
++    const row = get(
++      `SELECT (SELECT COUNT(*) FROM message WHERE conversation_id=?) AS n FROM conversation WHERE id=? AND user_id=?`,
++      id,
++      id,
++      userId,
++    ) as { n: number } | undefined;
++    if (!row || row.n > 0) return false;
++    // S-05：会话被用户删除时同步清掉关联提取任务里的原文（任务行保留，但不再留存原话）
++    run(`UPDATE memory_extract_task SET payload_json=NULL, updated_at=? WHERE conversation_id=? AND payload_json IS NOT NULL`, nowIso(), id);
++    run(`DELETE FROM conversation WHERE id=? AND user_id=?`, id, userId);
++    return true;
++  });
+ }
+ 
+ /**
+@@ -882,8 +893,17 @@ export function memorySourceLabel(m: { source?: string | null; origin?: string |
+   return '平台整理（只读）';
+ }
+ 
++export const MEMORY_MAPPING_LABEL: Record<string, string> = {
++  auto_confirmed: '归属已确认',
++  confirmed: '已人工确认',
++  unresolved: '归属待确认',
++  quarantined: '归属存疑（已隔离）',
++  rejected: '归属已驳回',
++};
++
+ export function shapeMemory(m: MemoryRow, avatarName?: string | null) {
+   const status = (MEMORY_FOLLOW_STATUS.includes(m.follow_status) ? m.follow_status : 'pending') as MemoryFollowStatus;
++  const mappingStatus = m.mapping_status || null;
+   return {
+     id: m.id,
+     avatar_id: m.avatar_id,
+@@ -900,6 +920,10 @@ export function shapeMemory(m: MemoryRow, avatarName?: string | null) {
+     follow_status: status,
+     follow_status_label: MEMORY_FOLLOW_LABEL[status],
+     follow_updated_at: m.follow_updated_at ?? null,
++    // m2-16：映射缺失按 fail-closed 显示为“归属待确认”，管理端可据此提示原因
++    mapping_status: mappingStatus ?? 'unresolved',
++    mapping_label: MEMORY_MAPPING_LABEL[mappingStatus ?? 'unresolved'] ?? '归属待确认',
++    mapping_reason: m.mapping_reason ?? (mappingStatus ? null : '缺少归属映射'),
+     // m2-13 会话层：老库缺列时读出来是 undefined，一律归 null（=不绑会话），行为与升级前一致
+     conversation_id: m.conversation_id ?? null,
+     created_at: m.created_at,
+@@ -984,7 +1008,14 @@ function memoryWhere(userId: string, f: MemoryFilter) {
+ export function listMemories(userId: string, limit: number, avatarId: string | null = null, filter: MemoryFilter = {}) {
+   const { sql, args } = memoryWhere(userId, { ...filter, avatarId: filter.avatarId ?? avatarId });
+   const rows = all(
+-    `SELECT m.*, a.name AS avatar_name FROM memory_item m
++    `SELECT m.*, a.name AS avatar_name,
++       CASE WHEN (SELECT COUNT(*) FROM memory_mapping c WHERE c.target_memory_id=m.id) > 1 THEN 'quarantined'
++         ELSE (SELECT x.status FROM memory_mapping x WHERE x.target_memory_id=m.id
++           ORDER BY CASE x.status WHEN 'quarantined' THEN 0 WHEN 'rejected' THEN 1 WHEN 'unresolved' THEN 2 WHEN 'auto_confirmed' THEN 3 ELSE 4 END, x.created_at, x.id LIMIT 1) END AS mapping_status,
++       CASE WHEN (SELECT COUNT(*) FROM memory_mapping c WHERE c.target_memory_id=m.id) > 1 THEN '存在多条归属映射（冲突），已隔离'
++         ELSE (SELECT x.reason FROM memory_mapping x WHERE x.target_memory_id=m.id
++           ORDER BY CASE x.status WHEN 'quarantined' THEN 0 WHEN 'rejected' THEN 1 WHEN 'unresolved' THEN 2 WHEN 'auto_confirmed' THEN 3 ELSE 4 END, x.created_at, x.id LIMIT 1) END AS mapping_reason
++     FROM memory_item m
+      LEFT JOIN avatar_profile a ON a.id = m.avatar_id
+      WHERE ${sql}
+      ORDER BY m.created_at DESC, m.id DESC LIMIT ?`,
+@@ -1015,7 +1046,14 @@ export function getMemory(userId: string, id: string): MemoryRow {
+ 
+ export function getMemoryView(userId: string, id: string) {
+   const row = get(
+-    `SELECT m.*, a.name AS avatar_name FROM memory_item m
++    `SELECT m.*, a.name AS avatar_name,
++       CASE WHEN (SELECT COUNT(*) FROM memory_mapping c WHERE c.target_memory_id=m.id) > 1 THEN 'quarantined'
++         ELSE (SELECT x.status FROM memory_mapping x WHERE x.target_memory_id=m.id
++           ORDER BY CASE x.status WHEN 'quarantined' THEN 0 WHEN 'rejected' THEN 1 WHEN 'unresolved' THEN 2 WHEN 'auto_confirmed' THEN 3 ELSE 4 END, x.created_at, x.id LIMIT 1) END AS mapping_status,
++       CASE WHEN (SELECT COUNT(*) FROM memory_mapping c WHERE c.target_memory_id=m.id) > 1 THEN '存在多条归属映射（冲突），已隔离'
++         ELSE (SELECT x.reason FROM memory_mapping x WHERE x.target_memory_id=m.id
++           ORDER BY CASE x.status WHEN 'quarantined' THEN 0 WHEN 'rejected' THEN 1 WHEN 'unresolved' THEN 2 WHEN 'auto_confirmed' THEN 3 ELSE 4 END, x.created_at, x.id LIMIT 1) END AS mapping_reason
++     FROM memory_item m
+      LEFT JOIN avatar_profile a ON a.id = m.avatar_id
+      WHERE m.id=? AND m.user_id=?`,
+     id,
+@@ -1058,43 +1096,64 @@ export function insertMemory(input: {
+   /** 幂等键：自动整理每轮都跑，靠它挡住同一句话反复入库 */
+   dedupKey?: string | null;
+ }): MemoryRow {
+-  // 归属校验：数字人必须是本人的；越权与不存在统一 NOT_FOUND
+-  const av = input.avatarId ? getAvatar(input.userId, input.avatarId) : null;
+-  if (input.conversationId) {
+-    const conv = get(`SELECT id FROM conversation WHERE id=? AND user_id=?`, input.conversationId, input.userId) as { id: string } | undefined;
+-    require(conv, 'NOT_FOUND');
+-  }
+-  // 条数上限按档独立计（产品口径 2026-12-15）：写满一个数字人不会吃掉另一个数字人或未关联档的额度
+-  if (countMemories(input.userId, av?.id ?? null) >= config.limits.memoryItems) {
+-    const scopeLabel = av ? `「${av.name}」的回忆` : '未关联数字人的回忆';
+-    throw new AppError('VALIDATION_FAILED', `${scopeLabel}最多保存 ${config.limits.memoryItems} 条，请先删除不用的`, {
+-      details: [{ field: 'content', issue: 'memory_limit' }],
+-    });
+-  }
+   const id = newId();
+   const ts = nowIso();
+   const origin = input.origin ?? 'manual';
+-  run(
+-    `INSERT INTO memory_item (id, user_id, avatar_id, content, source, occurred_at, category, tags, follow_status, created_at, updated_at, conversation_id, origin, dedup_key)
+-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+-    id,
+-    input.userId,
+-    input.avatarId ?? null,
+-    input.content,
+-    // 来源由 origin 服务端推导，客户端传什么都不算：自动提取的行不再是"用户本人提供"
+-    memorySourceFor(origin),
+-    input.occurredAt ?? null,
+-    input.category ?? null,
+-    input.tags ?? null,
+-    // 缺省必须是字面量 'pending'：直接把 undefined 交给 node:sqlite 会抛绑定错误（不是 null）
+-    MEMORY_FOLLOW_STATUS.includes(input.followStatus ?? 'pending') ? (input.followStatus ?? 'pending') : 'pending',
+-    ts,
+-    ts,
+-    input.conversationId ?? null,
+-    // 来源与幂等键：手工添加走 DEFAULT 之外的显式 'manual'，自动整理才带 dedup_key（同 user+key 唯一索引挡重复）
+-    origin,
+-    input.dedupKey ?? null,
+-  );
++  // S-02：归属/额度校验与记忆 + 归属映射写入放进同一个 tx 边界。
++  // tx() 根调用 BEGIN IMMEDIATE 先拿写锁，嵌套调用复用外层事务，因此并发写入不会越过额度上限。
++  tx(() => {
++    // 归属校验：数字人必须是本人的；越权与不存在统一 NOT_FOUND
++    const avatarId = input.avatarId ? input.avatarId : null;
++    const av = avatarId ? getAvatar(input.userId, avatarId) : null;
++    if (input.conversationId) {
++      const conv = get(`SELECT id, avatar_id FROM conversation WHERE id=? AND user_id=?`, input.conversationId, input.userId) as
++        | { id: string; avatar_id: string | null }
++        | undefined;
++      // 会话归属本人只是第一层：会话绑定的数字人必须与传入 avatarId 完全一致；
++      // 任一侧为空或不一致都按"不在了"拒绝，不自动补齐，也不放宽为悬空归属。
++      require(conv && avatarId && conv.avatar_id === avatarId, 'NOT_FOUND');
++    }
++    // 条数上限按档独立计（产品口径 2026-12-15）：写满一个数字人不会吃掉另一个数字人或未关联档的额度
++    if (countMemories(input.userId, av?.id ?? null) >= config.limits.memoryItems) {
++      const scopeLabel = av ? `「${av.name}」的回忆` : '未关联数字人的回忆';
++      throw new AppError('VALIDATION_FAILED', `${scopeLabel}最多保存 ${config.limits.memoryItems} 条，请先删除不用的`, {
++        details: [{ field: 'content', issue: 'memory_limit' }],
++      });
++    }
++    run(
++      `INSERT INTO memory_item (id, user_id, avatar_id, content, source, occurred_at, category, tags, follow_status, created_at, updated_at, conversation_id, origin, dedup_key, scope_status, importance)
++       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',0)`,
++      id,
++      input.userId,
++      avatarId,
++      input.content,
++      // 来源由 origin 服务端推导，客户端传什么都不算：自动提取的行不再是"用户本人提供"
++      memorySourceFor(origin),
++      input.occurredAt ?? null,
++      input.category ?? null,
++      input.tags ?? null,
++      // 缺省必须是字面量 'pending'：直接把 undefined 交给 node:sqlite 会抛绑定错误（不是 null）
++      MEMORY_FOLLOW_STATUS.includes(input.followStatus ?? 'pending') ? (input.followStatus ?? 'pending') : 'pending',
++      ts,
++      ts,
++      input.conversationId ?? null,
++      // 来源与幂等键：手工添加走 DEFAULT 之外的显式 'manual'，自动整理才带 dedup_key（同 user+key 唯一索引挡重复）
++      origin,
++      input.dedupKey ?? null,
++    );
++    // m2-16 归属映射：归属来自服务端已验证的参数（avatarId 已校验属于本人；为空=用户明确选择的全局档）
++    insertMemoryMapping({
++      userId: input.userId,
++      targetMemoryId: id,
++      scopeKind: avatarId ? 'avatar' : 'global',
++      avatarId,
++      status: 'auto_confirmed',
++      evidenceType: avatarId ? 'explicit_avatar' : 'explicit_user_global',
++      evidenceRef: avatarId ?? `user:${input.userId}`,
++      confidence: 1,
++      reason: avatarId ? '写入时显式绑定该用户名下的数字人（服务端已校验归属）' : '写入时未关联数字人，用户级全局档（服务端已校验）',
++    });
++  });
+   return getMemory(input.userId, id);
+ }
+ 
+@@ -1193,34 +1252,127 @@ export function setCompanionPrefs(userId: string, json: string | null): void {
+   run(`UPDATE customer_profile SET companion_prefs=?, updated_at=? WHERE user_id=?`, json, nowIso(), userId);
+ }
+ 
++/**
++ * m2-16 检索安全顺序（对应前置报告 D 节）：
++ *   1) SQL 硬过滤先行：user_id → 范围（本数字人专属 / 用户级全局）→ 归属映射（缺失/冲突/存疑/隔离一律 fail-closed）
++ *      → scope_status='active' → follow_status='pending'；过滤全部写在 WHERE，先于任何排序、LIMIT 与字符预算。
++ *   2) 只对通过硬过滤的允许集做评分排序：importance（0-100）+ relevance（与当前用户输入的词面相关度）− 时间衰减。
++ *   3) 最后按字符预算截断；omitted/closed 只统计允许集，不泄露被排除的存疑/越界条目。
++ * 不变量：任何未证明归属（缺映射、unresolved、quarantined、冲突、跨 user、scope_status 非 active）的行
++ * 都不可能出现在返回集合里；不存在"先评分取 Top-K 再过滤"的分支。
++ */
++export function normalizeMemoryText(s: string | null | undefined): string {
++  return String(s ?? '').toLowerCase().replace(/[^\p{Script=Han}a-z0-9]/gu, '');
++}
++
++/** 词面相关度 0..1：查询的字符二元组（英文按词）在正文中出现的比例；只供已过滤允许集内排序用 */
++export function memoryRelevance(content: string | null | undefined, query: string | null | undefined): number {
++  const q = normalizeMemoryText(query);
++  if (!q) return 0;
++  const c = normalizeMemoryText(content);
++  if (!c) return 0;
++  const tokens = new Set<string>();
++  for (let i = 0; i < q.length - 1; i += 1) tokens.add(q.slice(i, i + 2));
++  if (q.length === 1) tokens.add(q);
++  if (!tokens.size) return 0;
++  let hit = 0;
++  for (const t of tokens) if (c.includes(t)) hit += 1;
++  return hit / tokens.size;
++}
++
++/** 允许集评分：importance 主导；relevance 只在有 query 时加权；越老衰减越多（封顶 20） */
++export function memoryScore(row: Pick<MemoryRow, 'content' | 'importance' | 'occurred_at' | 'created_at'>, query?: string | null, nowMs = Date.now()): number {
++  const imp = Math.max(0, Math.min(100, Number(row.importance ?? 0) || 0));
++  const rel = query ? memoryRelevance(row.content, query) : 0;
++  const ts = Date.parse(String(row.occurred_at ?? row.created_at ?? ''));
++  const ageDays = Number.isFinite(ts) ? Math.max(0, (nowMs - ts) / 86_400_000) : 0;
++  const decay = Math.min(20, ageDays * 0.1);
++  return imp + rel * 3 - decay;
++}
++
++function allowedMemorySql(userId: string, avatarId: string | null, opts: { closed?: boolean } = {}): { sql: string; args: unknown[] } {
++  const avatar = avatarId ? String(avatarId) : '';
++  const args: unknown[] = [userId];
++  let scope: string;
++  if (avatar) {
++    scope = `((m.avatar_id=? AND mp.scope_kind='avatar' AND mp.avatar_id=?) OR (m.avatar_id IS NULL AND mp.scope_kind='global'))`;
++    args.push(avatar, avatar);
++  } else {
++    scope = `(m.avatar_id IS NULL AND mp.scope_kind='global')`;
++  }
++  const follow = opts.closed
++    ? `COALESCE(m.follow_status,'pending') <> 'pending'`
++    : `COALESCE(m.follow_status,'pending')='pending'`;
++  const sql = `
++    m.user_id=?
++    AND ${scope}
++    AND COALESCE(m.scope_status,'active')='active'
++    AND ${follow}
++    AND mp.user_id=m.user_id
++    AND mp.status IN ('auto_confirmed','confirmed')
++    AND NOT EXISTS (
++      SELECT 1 FROM memory_mapping x
++       WHERE x.target_memory_id=m.id
++         AND (
++           x.status IN ('unresolved','quarantined','rejected')
++           OR x.user_id <> m.user_id
++           OR x.scope_kind <> mp.scope_kind
++           OR IFNULL(x.avatar_id,'') <> IFNULL(mp.avatar_id,'')
++         )
++    )
++    AND (
++      SELECT COUNT(*) FROM memory_mapping y
++       WHERE y.target_memory_id=m.id
++         AND y.status IN ('auto_confirmed','confirmed')
++         AND y.user_id=m.user_id
++         AND y.scope_kind=mp.scope_kind
++         AND IFNULL(y.avatar_id,'')=IFNULL(mp.avatar_id,'')
++    ) = 1`;
++  return { sql, args };
++}
++
++/** 单一允许集查询入口：返回已通过全部硬过滤的候选行（尚未做字符预算） */
++export function queryAllowedMemories(
++  userId: string,
++  avatarId: string | null,
++  opts: { limit?: number; query?: string | null } = {},
++): MemoryRow[] {
++  const cap = Math.max(1, Math.trunc(opts.limit ?? config.limits.memoryItems * 2));
++  const { sql, args } = allowedMemorySql(userId, avatarId);
++  const rows = all(
++    `SELECT m.* FROM memory_item m
++     JOIN memory_mapping mp ON mp.target_memory_id=m.id
++     WHERE ${sql}
++     ORDER BY COALESCE(m.importance,0) DESC, COALESCE(m.occurred_at,m.created_at) DESC, m.created_at DESC, m.id DESC
++     LIMIT ?`,
++    ...args,
++    cap,
++  ) as unknown as MemoryRow[];
++  const q = String(opts.query ?? '').trim();
++  if (!q) return rows;
++  // 只在允许集内部重排；排序稳定兜底 created_at DESC, id DESC
++  return rows
++    .map((r, idx) => ({ r, idx, score: memoryScore(r, q) }))
++    .sort((a, b) => b.score - a.score || String(b.r.created_at).localeCompare(String(a.r.created_at)) || String(b.r.id).localeCompare(String(a.r.id)) || a.idx - b.idx)
++    .map((x) => x.r);
++}
++
+ /**
+  * 拼装对话前取回该用户对该数字人（或全局）提供的回忆；只读，不会在这里产生新回忆。
+- * 提示词预算：条数上限 = `2 × MEMORY_ITEMS_LIMIT`——上限按档独立计（未关联档 + 这个数字人档，各一份），
+- * 这里把两档都捞出来再按"最新优先"排队；字符预算 = `MEMORY_PROMPT_MAX_CHARS`，真正卡住长度的是它。
+- * 取用顺序是"最新优先"（超出预算时丢的是更早的回忆），返回时再按时间正排，
+- * 免得一个把每个数字人都存满回忆的账号每轮都往上游推几万字（超长提示词会顶到首包超时与 token 成本）。
++ * 先做归属/映射/scope/跟进状态硬过滤，再对允许集按 importance/relevance/时间衰减排序，最后字符预算截断；
++ * 返回时按评分从高到低（预算被压得极小时仍至少保留允许集里评分最高的一条）。
+  */
+ export function memoriesForPrompt(
+   userId: string,
+   avatarId: string | null,
++  opts: { query?: string | null } = {},
+ ): { items: MemoryRow[]; omitted: number; closed: number } {
+-  // P0-01：只取当前用户自己的行（全局回忆 + 该数字人的），并按跟进状态分流。
+-  // 已解决 / 不再跟进的回忆不进提示词：反复追问一件用户已经说清楚的事，是最容易被感知为"没在听"的地方。
+-  // 行本身留在库里（不删历史原数据），用户改回待跟进或主动提起时照样能用。
+-  const rows = all(
+-    `SELECT * FROM memory_item
+-     WHERE user_id=? AND (avatar_id IS NULL OR avatar_id=?) AND COALESCE(follow_status,'pending')='pending'
+-     ORDER BY created_at DESC, id DESC LIMIT ?`,
+-    userId,
+-    avatarId ?? '',
+-    config.limits.memoryItems * 2,
+-  ) as unknown as MemoryRow[];
++  const rows = queryAllowedMemories(userId, avatarId, { query: opts.query });
++  const closedSql = allowedMemorySql(userId, avatarId, { closed: true });
+   const closed = Number(
+     get(
+-      `SELECT COUNT(*) AS n FROM memory_item
+-        WHERE user_id=? AND (avatar_id IS NULL OR avatar_id=?) AND COALESCE(follow_status,'pending') <> 'pending'`,
+-      userId,
+-      avatarId ?? '',
++      `SELECT COUNT(*) AS n FROM memory_item m JOIN memory_mapping mp ON mp.target_memory_id=m.id WHERE ${closedSql.sql}`,
++      ...closedSql.args,
+     )?.n ?? 0,
+   );
+   const budget = Math.max(200, Math.trunc(config.limits.memoryPromptChars));
+@@ -1232,9 +1384,9 @@ export function memoriesForPrompt(
+     used += len;
+     picked.push(r);
+   }
+-  // 预算被压得极小（如 200 字）而单条回忆就有 500 字时，至少保留最新一条，别让回忆块变成空
++  // 预算被压得极小（如 200 字）而单条回忆就有 500 字时，至少保留允许集里评分最高的一条
+   if (picked.length === 0 && rows.length > 0) picked.push(rows[0]);
+-  return { items: picked.reverse(), omitted: rows.length - picked.length, closed };
++  return { items: picked, omitted: rows.length - picked.length, closed };
+ }
+ 
+ /** 当日用量（配额展示与护栏） */
+diff --git a/lib/retention.ts b/lib/retention.ts
+index 6031658..3451eb6 100644
+--- a/lib/retention.ts
++++ b/lib/retention.ts
+@@ -20,6 +20,7 @@ import { config } from './config';
+ import { all, get, nowIso, run, tx } from './db';
+ import { sweepExpiredHolds } from './points';
+ import { sweepCallPurgeQueue } from './call-summary';
++import { clearExtractTaskPayloadForSourceRefs } from './extract-tasks';
+ 
+ export type RetentionOpts = {
+   chatDays?: number;
+@@ -265,6 +266,8 @@ export function runRetention(opts: RetentionOpts = {}): RetentionReport {
+       ...lowIds,
+       batch,
+     ) as { id: string }[];
++    // S-05：这些将被保留期删除的消息，其关联提取任务里的原话同步清掉；未到期消息的任务不动
++    if (msgIds.length) clearExtractTaskPayloadForSourceRefs(msgIds.map((m) => m.id));
+     for (const m of msgIds) run(`DELETE FROM message WHERE id=?`, m.id);
+ 
+     // 积分不足满期账号：清理聊天消息、会话、聊天语音素材与回忆摘要（不动音色样本、数字人档案与积分账本）
+@@ -279,6 +282,8 @@ export function runRetention(opts: RetentionOpts = {}): RetentionReport {
+         ...lowIds,
+       ).changes;
+       r.low_balance_memory_items = run(`DELETE FROM memory_item WHERE user_id IN (${lowPh})`, ...lowIds).changes;
++      // m2-16：低余额满期清理同时清掉提取任务（避免残留指向已删会话/回忆的工作项）；映射随 memory_item 外键级联删除
++      run(`DELETE FROM memory_extract_task WHERE user_id IN (${lowPh})`, ...lowIds);
+     }
+     r.messages = msgIds.length + lowMsgDeleted;
+     r.low_balance_messages = lowMsgDeleted;
+@@ -292,6 +297,16 @@ export function runRetention(opts: RetentionOpts = {}): RetentionReport {
+     r.chat_assets = chatAssetsDeleted + lowAssetsDeleted;
+     r.low_balance_assets = lowAssetsDeleted;
+ 
++    // S-05：即将被保留期删除的空会话，其关联提取任务里的原话同步清掉
++    run(
++      `UPDATE memory_extract_task SET payload_json=NULL, updated_at=?
++        WHERE payload_json IS NOT NULL AND conversation_id IN (
++          SELECT c.id FROM conversation c WHERE c.updated_at < ? AND NOT EXISTS (SELECT 1 FROM message m WHERE m.conversation_id = c.id)${lowNotIn('c.user_id')}
++        )`,
++      nowTs,
++      cutChat,
++      ...lowIds,
++    );
+     const regConvDeleted = run(
+       `DELETE FROM conversation WHERE updated_at < ? AND NOT EXISTS (SELECT 1 FROM message m WHERE m.conversation_id = conversation.id)${lowNotIn('user_id')}`,
+       cutChat,
+diff --git a/package.json b/package.json
+index ae6999c..16d2f6a 100644
+--- a/package.json
++++ b/package.json
+@@ -15,6 +15,7 @@
+     "retention:dry": "node scripts/retention.mjs --dry-run",
+     "sweep:call-purge": "node scripts/call-purge-sweep.mjs",
+     "sweep:call-purge:dry": "node scripts/call-purge-sweep.mjs --dry-run",
++    "sweep:extract": "node scripts/extract-sweep.mjs",
+     "precheck:call": "node scripts/precheck-call-migrations.mjs",
+     "precheck:call:apply": "node scripts/precheck-call-migrations.mjs --apply",
+     "precheck:call:selftest": "node scripts/precheck-call-migrations.mjs --self-test",
+diff --git a/scripts/extract-sweep.mjs b/scripts/extract-sweep.mjs
+new file mode 100644
+index 0000000..6bb3a01
+--- /dev/null
++++ b/scripts/extract-sweep.mjs
+@@ -0,0 +1,74 @@
++#!/usr/bin/env node
++/**
++ * 独立聊天提取任务恢复扫描（S-03）。
++ *
++ *   npm run sweep:extract                 # 默认最多扫 20 条
++ *   npm run sweep:extract -- --limit=50   # 批次上限（1..200）
++ *   node scripts/extract-sweep.mjs --json
++ *
++ * 只复用 lib/extract-tasks.ts 的 sweepExtractTasks：
++ *   · 批次限制：LIMIT + 上限 200，避免一次扫全表；
++ *   · 租约校验：只接管 pending 或 lease_expires_at<=now 的过期 leased，claim 时校验 token；
++ *   · 重试上限：attempts < max_attempts，失败由 failExtractTask 退避或转 dead；
++ *   · 死信处理：耗尽次数的未终态任务由 reapExhaustedTasks 置 dead 并清 payload_json。
++ * 不做任何复杂调度，不依赖服务进程是否活着；可由 crontab 定时调用。
++ */
++import fs from 'node:fs';
++import path from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++import { loadDotEnv, loadLib, ROOT } from './tslib.mjs';
++
++const argv = process.argv.slice(2);
++const json = argv.includes('--json');
++const numArg = (name, def) => {
++  const hit = argv.find((a) => a.startsWith(`--${name}=`));
++  const n = hit ? Number(hit.split('=')[1]) : def;
++  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : def;
++};
++const limit = Math.min(200, Math.max(1, numArg('limit', 20)));
++const leaseMsArg = argv.find((a) => a.startsWith('--lease-ms='));
++const leaseMs = leaseMsArg && Number(leaseMsArg.split('=')[1]) > 0 ? Math.trunc(Number(leaseMsArg.split('=')[1])) : undefined;
++
++loadDotEnv();
++const dataDir = path.resolve(ROOT, process.env.DATA_DIR || 'data');
++const dbFile = path.join(dataDir, 'micro-chat.db');
++if (!fs.existsSync(dbFile)) {
++  console.error(`找不到数据库：${dbFile}\n先在项目目录启动一次服务让它建库，再来跑提取任务恢复扫描。`);
++  process.exit(2);
++}
++
++// m2-16 之前没有 memory_extract_task 表；给出明确提示，避免静默扫空表。
++{
++  const d = new DatabaseSync(dbFile, { readOnly: true });
++  const mig = d.prepare(`SELECT id FROM schema_migration WHERE id='m2-16-memory-mapping-extract-task'`).get();
++  const tbl = d.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='memory_extract_task'`).get();
++  d.close();
++  if (!mig || !tbl) {
++    console.error(
++      `库里还没有 memory_extract_task（迁移 m2-16-memory-mapping-extract-task 未执行）。\n` +
++        `启动一次新版本服务（或跑 npm run retention）让 lib/db.ts 的迁移登记后，再来跑这个任务。`,
++    );
++    process.exit(2);
++  }
++}
++
++try {
++  const tasks = await loadLib('extract-tasks', [], 'extractSweep');
++  const r = tasks.sweepExtractTasks({ limit, leaseMs });
++  const stats = tasks.extractTaskStats();
++  if (json) {
++    console.log(JSON.stringify({ ...r, limit, lease_ms: leaseMs ?? null, stats }));
++    process.exit(0);
++  }
++  console.log(`聊天提取任务恢复扫描 ${new Date().toISOString()}`);
++  console.log('—'.repeat(56));
++  console.log(`本轮扫描：${r.scanned}（批次上限 ${limit}）`);
++  console.log(`完成：${r.done}　待重试：${r.pending}　跳过：${r.skipped}　耗尽/死信：${r.dead}`);
++  console.log(`新增记忆：${r.inserted}　业务跳过：not_found=${r.business_skips.not_found} duplicate=${r.business_skips.duplicate} limit=${r.business_skips.limit}`);
++  console.log(`当前任务：pending=${stats.pending} leased=${stats.leased} done=${stats.done} dead=${stats.dead}`);
++  if (!r.scanned && !r.dead) console.log('本轮没有可恢复的提取任务。');
++  process.exit(0);
++} catch (e) {
++  console.error(`提取任务恢复扫描失败：${e instanceof Error ? e.stack ?? e.message : String(e)}`);
++  process.exit(1);
++}
+diff --git a/scripts/qa-golden.mjs b/scripts/qa-golden.mjs
+new file mode 100644
+index 0000000..5a933ec
+--- /dev/null
++++ b/scripts/qa-golden.mjs
+@@ -0,0 +1,1170 @@
++/**
++ * 阶段3第2项前置之后 · 黄金测试集（33 条，全部在隔离 DATA_DIR / mock provider 上运行）
++ *
++ *   GT-M-01..11 记忆归属/映射/注入/级联/注销/保留清理
++ *   GT-E-01..11 提取任务 + 通话摘要崩溃恢复/租约/去重/有限重试
++ *   GT-B-01..06 积分预扣/结算/退款/对账
++ *   GT-F-01..03 历史映射回填幂等 / fail-closed / 级联
++ *   GT-DB-01    旧库（m2-14/15/16 之前）升级幂等与失败回滚
++ *   GT-R-01     先过滤后排序 + 预算截断 + 跨数字人隔离
++ *
++ * 用法：node scripts/qa-golden.mjs（QA_KEEP=1 保留隔离 DATA_DIR；不触碰真实 data/backups/uploads/.env）
++ */
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { spawn } from 'node:child_process';
++import { pathToFileURL } from 'node:url';
++import { randomUUID, randomBytes } from 'node:crypto';
++import { DatabaseSync } from 'node:sqlite';
++import { loadLib, ROOT, rmRetry } from './tslib.mjs';
++
++const TAG = 'golden';
++const mainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-golden-'));
++const workerFile = path.join(mainDir, '_claim_worker.mjs');
++const results = [];
++let seq = 0;
++const uid = (p = 'g') => `${p}-${(seq += 1)}-${randomBytes(3).toString('hex')}`;
++const isoAgo = (ms) => new Date(Date.now() - ms).toISOString();
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++
++function log(id, name, pass, detail = '') {
++  const tag = `${id} ${name}`;
++  results.push({ id, name, pass: !!pass, detail: String(detail).slice(0, 240) });
++  console.log(`${pass ? 'PASS' : 'FAIL'} | ${tag}${detail ? ' | ' + String(detail).slice(0, 240) : ''}`);
++}
++
++async function test(id, name, fn) {
++  try {
++    const detail = await fn();
++    log(id, name, true, detail ?? '');
++  } catch (e) {
++    if (process.env.QA_STACK) console.error(e.stack);
++    log(id, name, false, `${e?.message ?? e}`);
++  }
++}
++
++function assert(cond, msg) {
++  if (!cond) throw new Error(msg || 'assertion failed');
++}
++
++function eq(a, b, msg) {
++  if (a !== b) throw new Error(`${msg || 'not equal'}: got ${JSON.stringify(a)}, want ${JSON.stringify(b)}`);
++}
++
++// —— 所有环境变量必须在首次 loadLib 之前设置（config.ts 在模块初始化时读取）——
++process.env.DATA_DIR = mainDir;
++process.env.NODE_ENV = 'development';
++process.env.BAILIAN_API_KEY = '';
++process.env.LLM_PROVIDER = 'mock';
++process.env.ASR_PROVIDER = 'mock';
++process.env.TTS_PROVIDER = 'mock';
++process.env.CALL_ASR_PROVIDER = 'mock';
++process.env.CALL_TTS_PROVIDER = 'mock';
++process.env.YIBAN_EXTRACT_ENABLED = 'true';
++process.env.YIBAN_EXTRACT_LEASE_MS = '120000';
++process.env.YIBAN_EXTRACT_RETRY_BASE_MS = '0';
++process.env.YIBAN_EXTRACT_RETRY_CAP_MS = '1';
++process.env.MEMORY_PROMPT_MAX_CHARS = '200';
++process.env.MEMORY_ITEMS_LIMIT = '100';
++process.env.POINTS_SIGNUP_GRANT = '10';
++process.env.POINTS_TEXT_TURN = '2';
++process.env.POINTS_HOLD_EXPIRE_MIN = '30';
++process.env.RETENTION_LOW_BALANCE_DAYS = '7';
++process.env.CALL_SUMMARY_MAX_ATTEMPTS = '3';
++process.env.CALL_PURGE_GRACE_MIN = '15';
++process.env.SEED_DEMO = '0';
++
++const EXTRAS = [
++  'models', 'chat', 'extract-tasks', 'call-summary', 'points', 'retention', 'account',
++  'auth', 'crypto', 'db', 'yiban-memory', 'yiban-prompt', 'call-purge', 'config',
++  'providers/index', 'providers/types', 'call', 'errors', 'calls',
++].filter((x) => x !== 'calls');
++const entry = await loadLib('models', EXTRAS.filter((x) => x !== 'models'), TAG);
++const impCache = new Map();
++async function imp(name) {
++  if (name === 'models') return entry;
++  if (!impCache.has(name)) {
++    const key = name === 'providers' ? 'providers/index' : name;
++    const url = pathToFileURL(path.join(ROOT, `.tmp-lib-load-${TAG}`, 'models', `${key}.mjs`)).href;
++    impCache.set(name, await import(url));
++  }
++  return impCache.get(name);
++}
++const models = entry;
++const db = await imp('db');
++const chat = await imp('chat');
++const tasks = await imp('extract-tasks');
++const summary = await imp('call-summary');
++const points = await imp('points');
++const retention = await imp('retention');
++const account = await imp('account');
++const auth = await imp('auth');
++const crypto = await imp('crypto');
++const yib = await imp('yiban-memory');
++const cfg = (await imp('config')).config;
++
++const DB = () => db.db();
++const one = (sql, ...a) => db.get(sql, ...a);
++const many = (sql, ...a) => db.all(sql, ...a);
++const run = (sql, ...a) => db.run(sql, ...a);
++const cnt = (table, where = '1=1', ...a) => Number(one(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`, ...a)?.n ?? 0);
++const iso = () => new Date().toISOString();
++
++function mkUser() {
++  const username = uid('u');
++  const row = auth.insertUser({ username, passwordHash: 'x-test-hash' });
++  return row;
++}
++function sessionUser(row, deviceId = 'dev-golden') {
++  return {
++    id: row.id,
++    username: row.username,
++    status: row.status,
++    ageConfirmed: row.age_confirmed === 1,
++    birthYear: null,
++    mustChangePassword: row.must_change_password === 1,
++    createdAt: row.created_at,
++    deviceId,
++    profile: auth.ensureProfile(row.id),
++  };
++}
++function mkAvatar(userId, name = '阿' + (++seq)) {
++  return models.insertAvatar({ userId, name });
++}
++function rawMemory(userId, o = {}) {
++  const id = o.id ?? crypto.newId();
++  const ts = o.createdAt ?? iso();
++  db.run(
++    `INSERT INTO memory_item
++       (id, user_id, avatar_id, content, source, occurred_at, category, tags, follow_status, follow_updated_at,
++        origin, dedup_key, conversation_id, created_at, updated_at, scope_status, importance)
++     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
++    id, userId, o.avatarId ?? null, o.content ?? '记忆-' + id,
++    o.source ?? 'user', o.occurredAt ?? null, o.category ?? null, o.tags ?? null,
++    o.followStatus ?? 'pending', null, o.origin ?? 'manual', o.dedupKey ?? null, o.conversationId ?? null,
++    ts, ts, o.scopeStatus ?? 'active', o.importance ?? 0,
++  );
++  return id;
++}
++function addMapping(o) {
++  const id = o.id ?? 'mp-' + randomUUID().slice(0, 12);
++  const ts = iso();
++  db.run(
++    `INSERT INTO memory_mapping
++       (id, user_id, target_memory_id, source_kind, source_id, scope_kind, avatar_id, status, evidence_type, evidence_ref,
++        confidence, reason, mapping_version, created_at, updated_at)
++     VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'm2-16-v1', ?, ?)`,
++    id, o.userId, o.target, 'memory_item', o.sourceId ?? o.target, o.scopeKind, o.avatarId ?? null,
++    o.status ?? 'auto_confirmed', o.evidenceType ?? 'test', o.evidenceRef ?? o.target, o.confidence ?? 1,
++    o.reason ?? 'test mapping', ts, ts,
++  );
++  return id;
++}
++function mapStatus(target) {
++  return many(`SELECT status, scope_kind, avatar_id, reason FROM memory_mapping WHERE target_memory_id=? ORDER BY created_at, id`, target);
++}
++function promptFor(user, avatarId, query = '') {
++  const r = models.memoriesForPrompt(user.id, avatarId, { query });
++  let av = null;
++  if (avatarId) av = models.getAvatar(user.id, avatarId);
++  const prompt = chat.buildSystemPrompt(av, user, 'none', r.items, r.omitted, r.closed);
++  return { ...r, prompt };
++}
++function insertMem(userId, o) {
++  return models.insertMemory({ userId, ...o });
++}
++function makeCall(userRow, avatarId, mid, { lines = [], settledAt = iso(), summaryStatus = 'pending', purgeStatus = 'pending' } = {}) {
++  const av = models.getAvatar(userRow.id, avatarId);
++  const conv = models.openConversation(userRow.id, avatarId);
++  let t = Date.parse(settledAt) - 5000;
++  for (const [idx, line] of lines.entries()) {
++    const role = idx % 2 === 0 ? 'user' : 'assistant';
++    models.insertMessage({
++      conversationId: conv.id,
++      role,
++      content: line,
++      inputMode: 'text',
++      replyMode: 'text_only',
++      requestId: `${mid}-line-${idx}-${randomBytes(2).toString('hex')}`,
++      status: 'completed',
++      createdAt: new Date((t += 100)).toISOString(),
++    });
++  }
++  const ts0 = isoAgo(3_600_000);
++  db.run(
++    `INSERT INTO call_session
++       (id, user_id, avatar_id, conversation_id, status, end_reason, started_at, ended_at, turns, asr_sec, tts_chars,
++        points_charged, points_refunded, created_at, settled_at, summary_status, summary_attempts, purge_status)
++     VALUES (?,?,?,?, 'ended', 'hangup', ?, ?, 1, 0, 0, 0, 0, ?, ?, ?, 0, ?)`,
++    mid, userRow.id, av.id, conv.id, ts0, settledAt, ts0, settledAt, summaryStatus, purgeStatus,
++  );
++  return { callId: mid, convId: conv.id };
++}
++async function waitFor(fn, ms = 2000) {
++  const deadline = Date.now() + ms;
++  while (Date.now() < deadline) {
++    if (await fn()) return true;
++    await sleep(20);
++  }
++  return false;
++}
++async function runChat(user, o) {
++  const rid = o.requestId ?? uid('rid');
++  const req = new Request('http://127.0.0.1/api/v1/chat/test', {
++    method: 'POST',
++    headers: { 'content-type': 'application/json', 'user-agent': 'qa-golden' },
++    body: '{}',
++  });
++  let done = null;
++  let error = null;
++  try {
++    for await (const ev of chat.runTurn({
++      user,
++      requestId: rid,
++      inputMode: o.inputMode ?? 'text',
++      content: o.content ?? null,
++      audioAssetId: o.audioAssetId ?? null,
++      conversationId: o.conversationId ?? null,
++      avatarId: o.avatarId ?? null,
++      replyMode: o.replyMode ?? 'text_only',
++      callId: o.callId ?? null,
++      externalSlot: o.externalSlot === true,
++      req,
++    })) {
++      if (ev.event === 'done') done = ev.data;
++    }
++  } catch (e) {
++    error = e;
++  }
++  return { rid, done, error };
++}
++
++/* ====================================================================== GT-M */
++
++await test('GT-M-01', '用户级全局记忆注入', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const A2 = mkAvatar(a.id, 'A2');
++  const b = mkUser();
++  const B1 = mkAvatar(b.id, 'B1');
++  const ua = sessionUser(a), ub = sessionUser(b);
++  const G = 'G关键记忆：每年冬至全家一起包荠菜饺子';
++  const gm = insertMem(a.id, { content: G, followStatus: 'pending' });
++  eq(gm.avatar_id, null, 'G avatar_id');
++  const r1 = promptFor(ua, A1.id), r2 = promptFor(ua, A2.id), rb = promptFor(ub, B1.id);
++  assert(r1.prompt.includes(G), 'A1 prompt missing G');
++  assert(r2.prompt.includes(G), 'A2 prompt missing G');
++  assert(!rb.prompt.includes(G), 'B prompt leaked G');
++  const views = models.listMemories(a.id, 20, null, {});
++  assert(views.some((m) => m.content === G), 'views missing G');
++  return 'A1/A2 均含 G，B 不含；列表可见';
++});
++
++await test('GT-M-02', '数字人专属隔离', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1'), A2 = mkAvatar(a.id, 'A2');
++  const u = sessionUser(a);
++  const M1 = 'M1专属：大女儿小满下月带外孙回杭州';
++  const M2 = 'M2专属：小儿子阿哲在成都开面馆';
++  insertMem(a.id, { avatarId: A1.id, content: M1 });
++  insertMem(a.id, { avatarId: A2.id, content: M2 });
++  const p1 = promptFor(u, A1.id, '杭州'), p2 = promptFor(u, A2.id, '成都');
++  assert(p1.prompt.includes(M1) && !p1.prompt.includes(M2), 'A1 isolation broken');
++  assert(p2.prompt.includes(M2) && !p2.prompt.includes(M1), 'A2 isolation broken');
++  const found = models.searchMemories(a.id, { q: '专属' });
++  assert(found.length >= 2, 'search user memories should find both');
++  return 'A1/A2 提示词互斥，用户级检索可见两条';
++});
++
++await test('GT-M-03', 'unresolved 不进入高置信注入', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1'), A2 = mkAvatar(a.id, 'A2');
++  const u = sessionUser(a);
++  const S = '未决归属：旧记录说想去看看海边的灯塔';
++  const mid = insertMem(a.id, { avatarId: A1.id, content: S }).id;
++  rawMemory(a.id, { avatarId: null, content: '正常记忆：喜欢喝茉莉花茶' });
++  run(`UPDATE memory_mapping SET status='unresolved', evidence_type='missing_avatar_evidence', reason='缺少可证明归属的证据' WHERE target_memory_id=?`, mid);
++  const p1 = promptFor(u, A1.id), p2 = promptFor(u, A2.id);
++  assert(!p1.prompt.includes(S) && !p2.prompt.includes(S), 'unresolved leaked');
++  eq(p1.items.some((x) => x.id === mid), false, 'items contains unresolved');
++  const view = models.listMemories(a.id, 20, null, {}).find((m) => m.id === mid);
++  assert(view.mapping_status === 'unresolved' && view.mapping_label.includes('待确认'), 'list status not unresolved: ' + JSON.stringify(view.mapping_label));
++  eq(mapStatus(mid)[0].status, 'unresolved', 'unresolved auto-changed');
++  return '提示词/items 不含；列表状态=待确认';
++});
++
++await test('GT-M-04', 'quarantined 完全阻断', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const u = sessionUser(a);
++  const S = '隔离记忆：疑似跨用户污染内容海岸线';
++  const mid = insertMem(a.id, { avatarId: A1.id, content: S }).id;
++  run(`UPDATE memory_mapping SET status='quarantined', scope_kind='global', avatar_id=NULL, reason='疑似跨用户冲突' WHERE target_memory_id=?`, mid);
++  run(`UPDATE memory_item SET importance=100, occurred_at=? WHERE id=?`, iso(), mid);
++  const ok = '正常记忆：周末喜欢晒太阳';
++  insertMem(a.id, { avatarId: A1.id, content: ok });
++  const r = promptFor(u, A1.id);
++  assert(!r.prompt.includes(S), 'quarantined leaked');
++  assert(r.prompt.includes(ok), 'normal conversation broken');
++  eq(r.items.some((x) => x.id === mid), false, 'quarantined in items');
++  eq(r.closed, 0, 'quarantined counted closed');
++  const view = models.listMemories(a.id, 20, null, {}).find((m) => m.id === mid);
++  eq(view.mapping_status, 'quarantined', 'view status');
++  eq(mapStatus(mid)[0].status, 'quarantined', 'status washed');
++  return '隔离项 0 注入，正常记忆仍可用';
++});
++
++await test('GT-M-05', '映射冲突不猜测归属', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1'), A2 = mkAvatar(a.id, 'A2');
++  const u = sessionUser(a);
++  const T = '冲突记忆：这条同时被 A1 与 A2 认领';
++  const mid = insertMem(a.id, { avatarId: A1.id, content: T }).id;
++  run(`DELETE FROM memory_mapping WHERE target_memory_id=?`, mid);
++  addMapping({ userId: a.id, target: mid, scopeKind: 'avatar', avatarId: A1.id, sourceId: 'src-a1' });
++  addMapping({ userId: a.id, target: mid, scopeKind: 'avatar', avatarId: A2.id, sourceId: 'src-a2' });
++  const before = mapStatus(mid);
++  const bf = db.backfillMemoryMappings(DB());
++  const after = mapStatus(mid);
++  eq(JSON.stringify(after), JSON.stringify(before), 'backfill changed conflict mappings');
++  assert(!promptFor(u, A1.id).prompt.includes(T) && !promptFor(u, A2.id).prompt.includes(T), 'conflict leaked');
++  eq(promptFor(u, A1.id).items.some((x) => x.id === mid), false, 'conflict in A1 items');
++  const view = models.listMemories(a.id, 20, null, {}).find((m) => m.id === mid);
++  eq(view.mapping_status, 'quarantined', 'conflict status not exposed');
++  const conflicts = Number(one(`SELECT COUNT(*) AS n FROM (SELECT target_memory_id FROM memory_mapping GROUP BY target_memory_id HAVING COUNT(*) > 1)`)?.n ?? 0);
++  assert(conflicts >= 1, 'conflict not observable');
++  return `冲突仍隔离；回填插入=${bf.inserted}`;
++});
++
++await test('GT-M-06', '冲突与过期记忆', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const u = sessionUser(a);
++  const q = '体检复查';
++  const old = insertMem(a.id, { avatarId: A1.id, content: '去年说好要去医院体检复查口腔', occurredAt: '2019-01-01', importance: 0 }).id;
++  const fresh = insertMem(a.id, { avatarId: A1.id, content: '今年说好要去医院体检复查眼睛', occurredAt: iso(), importance: 50 }).id;
++  const exp = insertMem(a.id, { avatarId: A1.id, content: '已过期记录：体检复查旧版本', occurredAt: iso(), importance: 100 }).id;
++  rawMemory(a.id, { avatarId: A1.id, content: '已过期脏数据：旧体检复查', scopeStatus: 'expired', importance: 100 });
++  // exp 由 insertMemory 建了 active；改为 expired 以验证 scope_status 过滤
++  run(`UPDATE memory_item SET scope_status='expired' WHERE id=?`, exp);
++  const r = promptFor(u, A1.id, q);
++  const ids = r.items.map((x) => x.id);
++  assert(!ids.includes(exp), 'expired by scope_status injected');
++  assert(!r.prompt.includes('旧体检复查'), 'expired raw injected');
++  if (ids.includes(old) && ids.includes(fresh)) assert(ids.indexOf(fresh) < ids.indexOf(old), 'newer should rank before old');
++  assert(ids.includes(fresh), 'fresh missing');
++  assert(cnt('memory_item', 'id IN (?,?,?)', old, fresh, exp) === 3, 'audit rows removed');
++  return 'expired 不入注入；新优先于旧；行仍可审计';
++});
++
++await test('GT-M-07', '关闭跟进不注入但保留计数', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const u = sessionUser(a);
++  const r1 = insertMem(a.id, { avatarId: A1.id, content: '已解决事项：复查已经做完', followStatus: 'pending' });
++  const r2 = insertMem(a.id, { avatarId: A1.id, content: '不再跟进事项：旧约定取消', followStatus: 'pending' });
++  const keep = insertMem(a.id, { avatarId: A1.id, content: '待跟进事项：下月去体检' });
++  models.setMemoryFollowStatus(a.id, r1.id, 'resolved');
++  models.setMemoryFollowStatus(a.id, r2.id, 'dropped');
++  const r = promptFor(u, A1.id);
++  eq(r.closed, 2, 'closed count');
++  assert(!r.prompt.includes('复查已经做完') && !r.prompt.includes('旧约定取消'), 'closed leaked');
++  assert(r.items.some((x) => x.id === keep.id), 'pending missing');
++  eq(models.listMemories(a.id, 20, null, { status: 'resolved' }).some((x) => x.id === r1.id), true, 'filter resolved');
++  eq(models.listMemories(a.id, 20, null, { status: 'dropped' }).some((x) => x.id === r2.id), true, 'filter dropped');
++  return `closed=${r.closed}，列表按状态可筛`;
++});
++
++await test('GT-M-08', '删除单条记忆级联映射', async () => {
++  const a = mkUser(), b = mkUser();
++  const A1 = mkAvatar(a.id, 'A1'), B1 = mkAvatar(b.id, 'B1');
++  const T = insertMem(a.id, { avatarId: A1.id, content: '待删除记忆' });
++  const keep = insertMem(a.id, { avatarId: A1.id, content: '保留记忆' });
++  insertMem(b.id, { avatarId: B1.id, content: 'B 的记忆' });
++  models.deleteMemory(a.id, T.id);
++  eq(cnt('memory_item', 'id=?', T.id), 0, 'memory row remains');
++  eq(cnt('memory_mapping', 'target_memory_id=?', T.id), 0, 'mapping remains');
++  eq(cnt('memory_mapping', 'target_memory_id=?', keep.id), 1, 'unrelated mapping deleted');
++  eq(cnt('memory_item', 'user_id=?', b.id), 1, 'B memory affected');
++  let code = '';
++  try { models.deleteMemory(a.id, T.id); } catch (e) { code = e.code; }
++  eq(code, 'NOT_FOUND', 'second delete code');
++  eq(cnt('memory_mapping', 'target_memory_id NOT IN (SELECT id FROM memory_item)'), 0, 'orphan mappings');
++  return '目标/映射同步消失，重复删 NOT_FOUND';
++});
++
++await test('GT-M-09', '删除数字人级联', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1'), A2 = mkAvatar(a.id, 'A2');
++  const u = sessionUser(a);
++  const m1 = insertMem(a.id, { avatarId: A1.id, content: 'A1 专属待级联' });
++  const g = insertMem(a.id, { content: '全局 G 保留记忆' });
++  const m2 = insertMem(a.id, { avatarId: A2.id, content: 'A2 专属保留记忆' });
++  models.deleteAvatar(a.id, A1.id);
++  eq(cnt('memory_item', 'id=?', m1.id), 0, 'A1 memory remains');
++  eq(cnt('memory_mapping', 'target_memory_id=?', m1.id), 0, 'A1 mapping remains');
++  eq(cnt('memory_item', 'id IN (?,?)', g.id, m2.id), 2, 'G/A2 memory deleted');
++  eq(cnt('memory_mapping', 'target_memory_id IN (?,?)', g.id, m2.id), 2, 'G/A2 mapping deleted');
++  const p = promptFor(u, A2.id);
++  assert(!p.prompt.includes('A1 专属待级联') && p.prompt.includes('A2 专属保留记忆') && p.prompt.includes('全局 G 保留记忆'), 'prompt after delete wrong');
++  return 'A1 记忆/映射清零，G/A2 保留';
++});
++
++await test('GT-M-10', '注销账号彻底清理', async () => {
++  const a = mkUser(), b = mkUser();
++  const A1 = mkAvatar(a.id, 'A1'), B1 = mkAvatar(b.id, 'B1');
++  const ma = insertMem(a.id, { avatarId: A1.id, content: 'A 的自动整理记忆', origin: 'chat_extract' });
++  insertMem(b.id, { avatarId: B1.id, content: 'B 的记忆保留' });
++  const asTask = tasks.enqueueChatExtractTask({ userId: a.id, avatarId: A1.id, conversationId: 'c-x', assistantMessageId: uid('am'), userText: '下周三说好了去复查', known: [] });
++  eq(cnt('memory_mapping', 'user_id=?', a.id), 1, 'A mapping setup');
++  eq(cnt('memory_extract_task', 'user_id=?', a.id), 1, 'A task setup');
++  const exportBefore = account.exportBundle(a.id);
++  const expMem = exportBefore.memory_items.find((x) => x.id === ma.id);
++  assert(expMem && expMem.source_label.includes('聊天自动整理'), 'export source_label wrong: ' + expMem?.source_label);
++  const bBefore = { m: cnt('memory_item', 'user_id=?', b.id), mp: cnt('memory_mapping', 'user_id=?', b.id), t: cnt('memory_extract_task', 'user_id=?', b.id) };
++  const realUser = auth.findUserByUsername(a.username);
++  const hash = await crypto.hashPassword('GoldenPass123');
++  run(`UPDATE user SET password_hash=?, password_algo='argon2id' WHERE id=?`, hash, a.id);
++  await account.deleteAccount({ userId: a.id, password: 'GoldenPass123', reason: null, req: new Request('http://127.0.0.1/x') });
++  for (const [t, col] of [['memory_item', 'user_id'], ['memory_mapping', 'user_id'], ['memory_extract_task', 'user_id'], ['points', 'user_id'], ['points_ledger', 'user_id'], ['conversation', 'user_id'], ['user', 'id']]) {
++    eq(cnt(t, `${col}=?`, a.id), 0, `${t} not cleared`);
++  }
++  eq(cnt('memory_item', 'user_id=?', b.id), bBefore.m, 'B memory changed');
++  eq(cnt('memory_mapping', 'user_id=?', b.id), bBefore.mp, 'B mapping changed');
++  eq(cnt('memory_extract_task', 'user_id=?', b.id), bBefore.t, 'B task changed');
++  eq(exportBefore.memory_items.some((x) => x.id === ma.id), true, 'export before missing');
++  return 'A 全表清零，B 一行不少；导出 source_label 正确';
++});
++
++await test('GT-M-11', '低余额保留清理', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  points.chargePoints(a.id, 9, 'voice_clone', { note: '测试扣到低余额' });
++  run(`UPDATE points SET updated_at=? WHERE user_id=?`, isoAgo(9 * 86_400_000), a.id);
++  const m = insertMem(a.id, { avatarId: A1.id, content: '低余额将被清理的回忆' });
++  eq(cnt('memory_mapping', 'target_memory_id=?', m.id), 1, 'mapping setup');
++  const ledgerBefore = cnt('points_ledger', 'user_id=?', a.id);
++  const opts = { chatDays: 9999, logDays: 9999, auditDays: 9999, timbreDays: 9999, callDays: 9999, lowBalanceDays: 7, batch: 100 };
++  const dry = retention.runRetention({ ...opts, dryRun: true });
++  eq(dry.low_balance_users, 1, 'dry users');
++  eq(dry.low_balance_memory_items, 1, 'dry memory items');
++  eq(dry.dry_run, true, 'dry flag');
++  eq(cnt('memory_item', 'id=?', m.id), 1, 'dry run deleted');
++  const real = retention.runRetention(opts);
++  assert(real.low_balance_users >= 1 && real.low_balance_memory_items >= 1, 'real low balance cleanup not counted');
++  eq(cnt('memory_item', 'id=?', m.id), 0, 'memory not deleted');
++  eq(cnt('memory_mapping', 'target_memory_id=?', m.id), 0, 'mapping not cascaded');
++  eq(cnt('points_ledger', 'user_id=?', a.id), ledgerBefore, 'ledger deleted');
++  eq(points.balanceOf(a.id), 1, 'balance changed');
++  const again = retention.runRetention(opts);
++  eq(again.low_balance_users, 0, 'repeat dry/execute counted again');
++  return 'dry/real 计数一致；记忆+映射清零、账本保留；重复 0';
++});
++
++/* ====================================================================== GT-E */
++
++let normalChat = null;
++await test('GT-E-01', '聊天每完成轮次恰好一次任务', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const u = sessionUser(a);
++  const text = '下周三说好了要去医院复查';
++  const r = await runChat(u, { avatarId: A1.id, content: text, replyMode: 'text_only' });
++  assert(r.done && r.done.status === 'completed', 'normal turn not completed: ' + (r.error?.message ?? r.done?.status));
++  const assistantId = r.done.message_id;
++  normalChat = { user: a, avatar: A1, text, assistantId };
++  const ok = await waitFor(() => {
++    const t = tasks.getExtractTaskBySource('chat_extract', assistantId);
++    return t && t.status === 'done';
++  }, 2500);
++  const task = tasks.getExtractTaskBySource('chat_extract', assistantId);
++  assert(task, 'no task created');
++  eq(cnt('memory_extract_task', 'task_type=? AND source_ref=?', 'chat_extract', assistantId), 1, 'task rows');
++  assert(ok, 'task not processed to done: ' + task.status);
++  assert(task.payload_json === null, 'payload not cleared after done');
++  const mem = models.listMemories(a.id, 20, A1.id, {}).find((x) => x.content.includes('下周三说好了'));
++  assert(mem && mem.source === 'ai_extract' && mem.origin === 'chat_extract' && mem.follow_status === 'pending', 'memory attrs wrong: ' + JSON.stringify(mem));
++  // 失败/中止轮：语音素材不存在，不产生任务
++  const beforeFail = cnt('memory_extract_task', 'user_id=?', a.id);
++  const rf = await runChat(u, { avatarId: A1.id, inputMode: 'voice', audioAssetId: 'missing-asset', replyMode: 'text_only' });
++  assert(rf.error, 'voice turn unexpectedly succeeded');
++  eq(cnt('memory_extract_task', 'user_id=?', a.id), beforeFail, 'failed turn created task');
++  // 通话轮：isCall=true 不建 chat_extract
++  const cid = uid('call');
++  db.run(`INSERT INTO call_session (id,user_id,avatar_id,conversation_id,status,started_at,created_at) VALUES (?,?,?,?, 'active',?,?)`, cid, a.id, A1.id, 'conv-' + cid, iso(), iso());
++  const rc = await runChat(u, { avatarId: A1.id, content: '下次约定好一起过生日', replyMode: 'text_only', callId: cid, externalSlot: true });
++  assert(rc.done && rc.done.status === 'completed', 'call turn failed: ' + (rc.error?.message ?? rc.done?.status));
++  eq(cnt('memory_extract_task', 'user_id=? AND task_type=?', a.id, 'chat_extract'), 1, 'call/failed turn created chat task');
++  return 'normal→1 done 任务+记忆；failed/call→0 任务';
++});
++
++await test('GT-E-02', '同轮重复触发/重复抽取幂等', async () => {
++  assert(normalChat, 'depends GT-E-01');
++  const { user, avatar, text, assistantId } = normalChat;
++  const memBefore = cnt('memory_item', "user_id=? AND avatar_id=? AND content LIKE '下周三说好了%'", user.id, avatar.id);
++  const again = tasks.enqueueChatExtractTask({ userId: user.id, avatarId: avatar.id, conversationId: 'other-conv', assistantMessageId: assistantId, userText: text, known: [] });
++  eq(again.created, false, 'duplicate enqueue created task');
++  eq(tasks.processChatExtractTask(again.id), 'skipped', 'done task re-claimed');
++  eq(cnt('memory_extract_task', 'task_type=? AND source_ref=?', 'chat_extract', assistantId), 1, 'task rows');
++  eq(cnt('memory_item', "user_id=? AND content LIKE '下周三说好了%'", user.id), memBefore, 'duplicate memory written');
++  eq(memBefore, 1, 'expected exactly one memory');
++  const t = tasks.getExtractTaskBySource('chat_extract', assistantId);
++  eq(t.status, 'done', 'task status');
++  return '唯一键 1 行；重放 skipped；记忆不增';
++});
++
++await test('GT-E-03', '同一句话跨数字人独立去重', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1'), A2 = mkAvatar(a.id, 'A2');
++  const text = '下个月约定好一起去体检复查';
++  const runOne = (av, tag) => {
++    const conv = models.openConversation(a.id, av.id).id;
++    const q = tasks.enqueueChatExtractTask({ userId: a.id, avatarId: av.id, conversationId: conv, assistantMessageId: uid('am'), userText: text, known: [] });
++    return tasks.processChatExtractTask(q.id);
++  };
++  eq(runOne(A1, '1'), 'done', 'A1 first');
++  eq(runOne(A2, '1'), 'done', 'A2 first');
++  eq(cnt('memory_item', 'user_id=? AND avatar_id=?', a.id, A1.id), 1, 'A1 count');
++  eq(cnt('memory_item', 'user_id=? AND avatar_id=?', a.id, A2.id), 1, 'A2 count');
++  const keys = many(`SELECT avatar_id, dedup_key FROM memory_item WHERE user_id=? ORDER BY avatar_id`, a.id);
++  assert(keys[0].dedup_key !== keys[1].dedup_key, 'dedup keys not scoped by avatar');
++  eq(runOne(A1, '2'), 'done', 'A1 repeat');
++  eq(cnt('memory_item', 'user_id=? AND avatar_id=?', a.id, A1.id), 1, 'A1 duplicate');
++  return 'A1/A2 各 1 条；同档重复不增';
++});
++
++await test('GT-E-04', '并发认领唯一赢家', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const q = tasks.enqueueChatExtractTask({ userId: a.id, avatarId: A1.id, conversationId: 'conv-c', assistantMessageId: uid('am'), userText: '周末说好了去公园散步', known: [] });
++  const modUrl = path.join(ROOT, `.tmp-lib-load-${TAG}`, 'models', 'extract-tasks.mjs');
++  fs.writeFileSync(workerFile, `import { pathToFileURL } from 'node:url';
++const [,, modPath, taskId, workerId] = process.argv;
++const m = await import(pathToFileURL(modPath).href);
++const c = m.claimExtractTask(taskId, { workerId, leaseMs: 60000 });
++process.stdout.write(JSON.stringify(c ? { ok: true, token: c.token, attempts: c.attempts } : { ok: false }));
++`);
++  const spawnWorker = (wid) => new Promise((resolve) => {
++    const child = spawn(process.execPath, [workerFile, modUrl, q.id, wid], {
++      env: { ...process.env, DATA_DIR: mainDir, NODE_ENV: 'development', BAILIAN_API_KEY: '', LLM_PROVIDER: 'mock', ASR_PROVIDER: 'mock', TTS_PROVIDER: 'mock' },
++      stdio: ['ignore', 'pipe', 'pipe'],
++    });
++    let out = '', err = '';
++    child.stdout.on('data', (d) => (out += d));
++    child.stderr.on('data', (d) => (err += d));
++    child.on('close', (code) => {
++      try { resolve({ ...JSON.parse(out.trim()), code, err }); } catch { resolve({ ok: false, parse: false, code, out, err }); }
++    });
++  });
++  const [w1, w2] = await Promise.all([spawnWorker('w1'), spawnWorker('w2')]);
++  const winners = [w1, w2].filter((x) => x.ok);
++  eq(winners.length, 1, 'winners != 1: ' + JSON.stringify([w1, w2]));
++  eq(winners[0].token, 1, 'first token');
++  const claimedTask = tasks.getExtractTask(q.id);
++  eq(claimedTask.status, 'leased', 'task status after claim');
++  eq(claimedTask.attempts, 1, 'attempts after one claim');
++  // 赢家在父进程完成提交（合法 token），另一个进程未写任何记忆
++  tasks.commitExtractTask(q.id, 1, () => {
++    insertMem(a.id, { avatarId: A1.id, content: '周末说好了去公园散步', origin: 'chat_extract', dedupKey: yib.noteDedupKey(A1.id, '周末说好了去公园散步'), followStatus: 'pending' });
++  });
++  eq(cnt('memory_item', 'user_id=? AND avatar_id=?', a.id, A1.id), 1, 'memory rows');
++  eq(tasks.getExtractTask(q.id).status, 'done', 'final task status');
++  return `两进程恰好 1 个 claim 成功(token=1)，另一 0 行；最终 1 记忆 1 done`;
++});
++
++await test('GT-E-05', '租约过期接管与迟到覆写阻断', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const q = tasks.enqueueChatExtractTask({ userId: a.id, avatarId: A1.id, conversationId: 'conv-l', assistantMessageId: uid('am'), userText: '说好了周末去看花展', known: [] });
++  const c1 = tasks.claimExtractTask(q.id, { workerId: 'A', leaseMs: 10 });
++  assert(c1 && c1.token === 1, 'A claim failed');
++  await sleep(25);
++  const c2 = tasks.claimExtractTask(q.id, { workerId: 'B', leaseMs: 60000 });
++  assert(c2 && c2.token === 2 && c2.attempts === 2, 'B takeover failed: ' + JSON.stringify(c2));
++  tasks.commitExtractTask(q.id, c2.token, () => {
++    insertMem(a.id, { avatarId: A1.id, content: 'B 写入的记忆：说好了周末去看花展', origin: 'chat_extract', dedupKey: 'b-write' });
++  });
++  let lateErr = '';
++  try {
++    tasks.commitExtractTask(q.id, c1.token, () => {
++      insertMem(a.id, { avatarId: A1.id, content: 'A 迟到覆盖记忆', origin: 'chat_extract', dedupKey: 'a-late' });
++    });
++  } catch (e) { lateErr = e.name + ':' + e.message; }
++  assert(lateErr.startsWith('LeaseLostError'), 'late commit not blocked: ' + lateErr);
++  const fs1 = tasks.failExtractTask(q.id, c1.token, new Error('late fail'));
++  assert(fs1 === 'lost', 'late fail not lost: ' + fs1);
++  eq(cnt('memory_item', "user_id=? AND content LIKE 'A 迟到%'", a.id), 0, 'late worker wrote memory');
++  eq(cnt('memory_item', "user_id=? AND content LIKE 'B 写入%'", a.id), 1, 'B memory missing');
++  const t = tasks.getExtractTask(q.id);
++  eq(t.status, 'done', 'task overwritten');
++  assert(Number(t.lease_token) === 2, 'token regressed');
++  return 'B(token2) done；A(token1) 迟到 commit/fail 均 lost，零写入';
++});
++
++await test('GT-E-06', '模型调用中崩溃恢复', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const conv = models.openConversation(a.id, A1.id).id;
++  const q = tasks.enqueueChatExtractTask({ userId: a.id, avatarId: A1.id, conversationId: conv, assistantMessageId: uid('am'), userText: '下周约定好去复查', known: [] });
++  const c1 = tasks.claimExtractTask(q.id, { workerId: 'crash-A', leaseMs: 10 });
++  eq(c1.token, 1, 'first token');
++  await sleep(25); // 模拟进程崩溃/挂起，未提交，租约过期
++  const swept = tasks.sweepExtractTasks({ limit: 10, leaseMs: 60000 });
++  assert(swept.done >= 1, 'sweep did not recover: ' + JSON.stringify(swept));
++  const t = tasks.getExtractTask(q.id);
++  eq(t.status, 'done', 'recovered status');
++  eq(t.attempts, 2, 'attempts after takeover');
++  eq(t.lease_token, 2, 'token after takeover');
++  eq(cnt('memory_item', 'user_id=?', a.id), 1, 'memory count');
++  return '租约过期重领 attempts=2/token=2，done，记忆 1 条';
++});
++
++await test('GT-E-07', '模型成功但提交前崩溃', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const conv = models.openConversation(a.id, A1.id).id;
++  const q = tasks.enqueueChatExtractTask({ userId: a.id, avatarId: A1.id, conversationId: conv, assistantMessageId: uid('am'), userText: '下个月说好了去体检', known: [] });
++  const c = tasks.claimExtractTask(q.id, { workerId: 'crash-B', leaseMs: 15 });
++  let boom = '';
++  try {
++    tasks.commitExtractTask(q.id, c.token, () => {
++      insertMem(a.id, { avatarId: A1.id, content: '半批记忆不应落库', origin: 'chat_extract', dedupKey: 'half-1' });
++      throw new Error('simulated crash during commit');
++    });
++  } catch (e) { boom = e.message; }
++  assert(boom.includes('simulated crash'), 'did not throw');
++  eq(cnt('memory_item', 'user_id=?', a.id), 0, 'partial batch committed');
++  const mid = tasks.getExtractTask(q.id);
++  eq(mid.status, 'leased', 'status should remain leased before sweep');
++  await sleep(25);
++  const swept = tasks.sweepExtractTasks({ limit: 10, leaseMs: 60000 });
++  assert(swept.done >= 1, 'sweep recover failed');
++  eq(cnt('memory_item', 'user_id=?', a.id), 1, 'final memory count');
++  eq(tasks.getExtractTask(q.id).status, 'done', 'final status');
++  return '提交事务回滚 0 记忆；过期重领后 1 记忆 done';
++});
++
++await test('GT-E-08', '提交后崩溃不重复', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const src = uid('am');
++  const conv = models.openConversation(a.id, A1.id).id;
++  const q = tasks.enqueueChatExtractTask({ userId: a.id, avatarId: A1.id, conversationId: conv, assistantMessageId: src, userText: '下次约定好一起去看海', known: [] });
++  eq(tasks.processChatExtractTask(q.id), 'done', 'first process');
++  eq(cnt('memory_item', 'user_id=?', a.id), 1, 'first memory');
++  eq(cnt('memory_extract_task', 'task_type=? AND source_ref=?', 'chat_extract', src), 1, 'task rows');
++  const again = tasks.enqueueChatExtractTask({ userId: a.id, avatarId: A1.id, conversationId: conv, assistantMessageId: src, userText: '下次约定好一起去看海', known: [] });
++  eq(again.created, false, 're-enqueue after done');
++  eq(tasks.processChatExtractTask(q.id), 'skipped', 'done task processed again');
++  eq(cnt('memory_item', 'user_id=?', a.id), 1, 'duplicate memory');
++  eq(cnt('memory_extract_task', 'user_id=? AND status=?', a.id, 'done'), 1, 'second done row');
++  return 'done 后重放/重入队均 no-op，记忆 1';
++});
++
++await test('GT-E-09', '失败重试有限且死信可见', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const conv = models.openConversation(a.id, A1.id).id;
++  const q = tasks.enqueueExtractTask({
++    userId: a.id, avatarId: A1.id, conversationId: conv, taskType: 'chat_extract', sourceRef: uid('am'), origin: 'chat_extract',
++    payload: { userText: '下周约定好去复查', known: [] }, maxAttempts: 3,
++  });
++  // 模拟临时故障（database is locked）：失败挂 pending 保留 payload，重试到上限后 dead 并清 payload
++  run(`CREATE TABLE IF NOT EXISTS _golden_fail_ctrl(flag INTEGER)`);
++  run(`DELETE FROM _golden_fail_ctrl`);
++  run(`INSERT INTO _golden_fail_ctrl(flag) VALUES(1)`);
++  run(`DROP TRIGGER IF EXISTS _golden_fail_mem`);
++  run(`CREATE TRIGGER _golden_fail_mem BEFORE INSERT ON memory_item WHEN (SELECT flag FROM _golden_fail_ctrl LIMIT 1)=1 BEGIN SELECT RAISE(ABORT,'database is locked'); END`);
++  const seqStatuses = [];
++  try {
++    for (let i = 1; i <= 3; i += 1) {
++      const st = tasks.processChatExtractTask(q.id);
++      seqStatuses.push(st);
++      const t = tasks.getExtractTask(q.id);
++      eq(t.attempts, i, `attempt ${i}`);
++      if (i < 3) {
++        eq(t.status, 'pending', `status after ${i}`);
++        assert(t.payload_json && String(t.payload_json).includes('复查'), `pending ${i} payload lost`);
++      }
++    }
++  } finally {
++    run(`DROP TRIGGER IF EXISTS _golden_fail_mem`);
++    run(`DELETE FROM _golden_fail_ctrl`);
++  }
++  const dead = tasks.getExtractTask(q.id);
++  eq(dead.status, 'dead', 'status after max attempts');
++  eq(dead.attempts, 3, 'dead attempts');
++  assert(dead.last_error && dead.last_error.length > 0, 'last_error empty');
++  assert(dead.payload_json === null, 'dead payload not cleared');
++  const before = cnt('memory_item', 'user_id=?', a.id);
++  const sw = tasks.sweepExtractTasks({ limit: 10 });
++  eq(sw.scanned, 0, 'dead task rescanned');
++  eq(tasks.processChatExtractTask(q.id), 'skipped', 'dead task reprocessed');
++  eq(cnt('memory_item', 'user_id=?', a.id), before, 'failed task wrote memory');
++  eq(seqStatuses.join(','), 'pending,pending,dead', 'status sequence');
++  return '临时故障 attempts 1→2→3 pending 保留 payload；dead 清 payload；后续不再扫描';
++});
++
++await test('GT-E-10', '通话摘要提交与清理宽限', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const okCall = makeCall(a, A1.id, uid('callok'), { lines: ['我喜欢喝乌龙茶', '好的，我记住了'] });
++  await summary.afterCallSettled(okCall.callId);
++  const row = one(`SELECT summary_status, summary_attempts, purge_status FROM call_session WHERE id=?`, okCall.callId);
++  eq(row.summary_status, 'done', 'summary status');
++  eq(row.purge_status, 'done', 'purge status');
++  eq(cnt('conversation', 'id=?', okCall.convId), 0, 'conversation not purged');
++  eq(cnt('message', 'conversation_id=?', okCall.convId), 0, 'messages not purged');
++  const mems = many(`SELECT id, content, source, origin, dedup_key, avatar_id FROM memory_item WHERE user_id=?`, a.id);
++  eq(mems.length, 1, 'memory count');
++  assert(mems[0].content.includes('乌龙茶') && mems[0].source === 'ai_extract' && mems[0].origin === 'call_summary' && mems[0].dedup_key.startsWith(`call:${okCall.callId}:m:`), 'memory attrs wrong: ' + JSON.stringify(mems[0]));
++  eq(cnt('memory_mapping', 'target_memory_id=?', mems[0].id), 1, 'mapping missing');
++  eq(mapStatus(mems[0].id)[0].scope_kind, 'avatar', 'mapping scope');
++  await summary.afterCallSettled(okCall.callId);
++  await summary.afterCallSettled(okCall.callId);
++  eq(cnt('memory_item', 'user_id=?', a.id), 1, 'repeat wrote duplicate memory');
++  eq(cnt('memory_extract_task', 'task_type=? AND source_ref=?', 'call_summary', okCall.callId), 1, 'call task rows');
++  eq(tasks.getExtractTaskBySource('call_summary', okCall.callId).status, 'done', 'call task status');
++
++  // 失败分支：空转写 → 摘要失败，宽限期内保留原文 deferred；3 次失败后 abandoned 清理
++  const badCall = makeCall(a, A1.id, uid('callbad'), { lines: [] });
++  await summary.afterCallSettled(badCall.callId);
++  let r1 = one(`SELECT summary_status, summary_attempts, purge_status FROM call_session WHERE id=?`, badCall.callId);
++  eq(r1.summary_status, 'failed', 'bad summary status 1');
++  eq(r1.summary_attempts, 1, 'bad attempts 1');
++  eq(r1.purge_status, 'deferred', 'bad purge deferred');
++  eq(cnt('conversation', 'id=?', badCall.convId), 1, 'conversation purged inside grace');
++  await summary.afterCallSettled(badCall.callId);
++  const r2 = one(`SELECT summary_status, summary_attempts, purge_status FROM call_session WHERE id=?`, badCall.callId);
++  eq(r2.summary_attempts, 2, 'bad attempts 2');
++  eq(cnt('conversation', 'id=?', badCall.convId), 1, 'conversation purged in grace 2');
++  await summary.afterCallSettled(badCall.callId);
++  const r3 = one(`SELECT summary_status, summary_attempts, purge_status FROM call_session WHERE id=?`, badCall.callId);
++  eq(r3.summary_attempts, 3, 'bad attempts 3');
++  eq(r3.purge_status, 'abandoned', 'bad purge abandoned');
++  eq(cnt('conversation', 'id=?', badCall.convId), 0, 'bad conversation not cleaned after attempts');
++  eq(tasks.getExtractTaskBySource('call_summary', badCall.callId).status, 'dead', 'bad task not dead');
++  eq(cnt('memory_item', 'user_id=? AND avatar_id=?', a.id, A1.id), 1, 'failure wrote extra memory');
++  return '成功 done+1 记忆+purge done；失败重试 3 次 deferred→abandoned，不写记忆';
++});
++
++await test('GT-E-11', '无转写/空摘要不写记忆', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  insertMem(a.id, { avatarId: A1.id, content: '已有记忆：不要被覆盖' });
++  const before = cnt('memory_item', 'user_id=?', a.id);
++  const c = makeCall(a, A1.id, uid('callempty'), { lines: ['今天天气不错', '是呀，风很轻'] });
++  await summary.afterCallSettled(c.callId);
++  const row = one(`SELECT summary_status, purge_status FROM call_session WHERE id=?`, c.callId);
++  eq(row.summary_status, 'done', 'empty memories still succeeded summary');
++  eq(row.purge_status, 'done', 'purge done');
++  eq(cnt('conversation', 'id=?', c.convId), 0, 'conversation remains');
++  eq(cnt('memory_item', 'user_id=?', a.id), before, 'empty summary wrote memory');
++  eq(cnt('memory_item', "user_id=? AND TRIM(COALESCE(content,''))=''", a.id), 0, 'empty content row');
++  assert(one(`SELECT content FROM memory_item WHERE user_id=?`, a.id).content === '已有记忆：不要被覆盖', 'other memory changed');
++  return '空 memories → 0 新记忆、无空行、摘要/清理推进 done';
++});
++
++/* ====================================================================== GT-B */
++
++await test('GT-B-01', '预扣并发与余额不足', async () => {
++  const a = mkUser();
++  const bal0 = points.balanceOf(a.id);
++  eq(bal0, 10, 'signup grant');
++  const h1 = points.reserveTurn(a.id, uid('b1'), 10, 'first');
++  assert(h1, 'first reserve failed');
++  let code = '';
++  try { points.reserveTurn(a.id, uid('b1-2'), 10, 'second'); } catch (e) { code = e.code; }
++  eq(code, 'INSUFFICIENT_POINTS', 'second reserve code');
++  eq(points.balanceOf(a.id), 0, 'balance negative/incorrect');
++  eq(cnt('points_ledger', "user_id=? AND request_id LIKE 'b1-2%'", a.id), 0, 'failed reserve ledger row');
++  const b = mkUser();
++  points.chargePoints(b.id, 10, 'voice_clone');
++  const nBefore = cnt('points_ledger', 'user_id=?', b.id);
++  let code2 = '';
++  try { points.reserveTurn(b.id, uid('b-poor'), 1); } catch (e) { code2 = e.code; }
++  eq(code2, 'INSUFFICIENT_POINTS', 'poor reserve code');
++  eq(cnt('points_ledger', 'user_id=?', b.id), nBefore, 'poor reserve ledger row');
++  eq(points.auditWallet(a.id).consistent, true, 'audit A');
++  eq(points.auditWallet(b.id).consistent, true, 'audit B');
++  return '仅 1 笔预扣成功；余额不为负；不足无流水；对账一致';
++});
++
++await test('GT-B-02', '结算+退未用幂等', async () => {
++  const a = mkUser();
++  const rid = uid('settle');
++  const h = points.reserveTurn(a.id, rid, 6, 'pre');
++  eq(points.balanceOf(a.id), 4, 'after hold');
++  points.settleTurn(h, a.id, 4, '退回未用');
++  eq(points.balanceOf(a.id), 8, 'after settle');
++  const rows1 = many(`SELECT delta, kind, state, dedup_key FROM points_ledger WHERE user_id=? ORDER BY created_at, id`, a.id);
++  eq(rows1.filter((r) => r.kind === 'turn_refund').length, 1, 'refund rows');
++  eq(rows1.find((r) => r.kind === 'turn_refund').dedup_key, `refund:${rid}`, 'refund dedup');
++  points.settleTurn(h, a.id, 4, '重复');
++  eq(points.balanceOf(a.id), 8, 'second settle changed balance');
++  eq(cnt('points_ledger', "user_id=? AND kind='turn_refund'", a.id), 1, 'second refund');
++  eq(points.auditWallet(a.id).consistent, true, 'audit');
++  return '净扣 2，refund 1 条 dedup=refund:<rid>，二次 settle 0 变更';
++});
++
++await test('GT-B-03', '失败全额回退幂等', async () => {
++  const a = mkUser();
++  const rid = uid('rel');
++  const h = points.reserveTurn(a.id, rid, 6, 'pre');
++  eq(points.balanceOf(a.id), 4, 'after hold');
++  points.releaseTurn(h, a.id, '失败退回');
++  eq(points.balanceOf(a.id), 10, 'after release');
++  points.releaseTurn(h, a.id, '重复退回');
++  eq(points.balanceOf(a.id), 10, 'second release changed balance');
++  eq(cnt('points_ledger', "user_id=? AND kind='turn_refund'", a.id), 1, 'refund rows');
++  eq(one(`SELECT state FROM points_ledger WHERE request_id=? AND kind='turn'`, rid).state, 'refunded', 'hold state');
++  eq(points.auditWallet(a.id).consistent, true, 'audit');
++  return 'held→refunded，余额回 10，重复 release 无新流水';
++});
++
++await test('GT-B-04', '同 requestId 已结算冲突', async () => {
++  const a = mkUser();
++  const rid = uid('same');
++  const h = points.reserveTurn(a.id, rid, 2, 'pre');
++  points.settleTurn(h, a.id, 0, 'done');
++  const bal = points.balanceOf(a.id);
++  const n = cnt('points_ledger', 'user_id=?', a.id);
++  let code = '';
++  try { points.reserveTurn(a.id, rid, 2, 'again'); } catch (e) { code = e.code; }
++  eq(code, 'IDEMPOTENCY_CONFLICT', 'conflict code');
++  eq(points.balanceOf(a.id), bal, 'balance changed');
++  eq(cnt('points_ledger', 'user_id=?', a.id), n, 'ledger changed');
++  return '抛 IDEMPOTENCY_CONFLICT，余额/流水不变';
++});
++
++await test('GT-B-05', '过期挂账清扫与对账', async () => {
++  const a = mkUser();
++  const rid = uid('exp');
++  const h = points.reserveTurn(a.id, rid, 6, 'expired hold');
++  run(`UPDATE points_ledger SET created_at=? WHERE id=?`, isoAgo(3 * 86_400_000), h.id);
++  const c = mkUser();
++  const callId = uid('activecall');
++  db.run(`INSERT INTO call_session (id,user_id,avatar_id,conversation_id,status,started_at,created_at,last_heartbeat_at) VALUES (?,?,?,?, 'active',?,?,?)`, callId, c.id, 'av-x', 'conv-x', iso(), iso(), iso());
++  const hc = points.reserveTurn(c.id, uid('activehold'), 6, 'active call hold', callId);
++  run(`UPDATE points_ledger SET created_at=? WHERE id=?`, isoAgo(3 * 86_400_000), hc.id);
++  const swept = points.sweepExpiredHolds(50);
++  assert(swept >= 1, 'sweep refunded 0');
++  eq(one(`SELECT state FROM points_ledger WHERE id=?`, h.id).state, 'refunded', 'expired state');
++  eq(one(`SELECT state FROM points_ledger WHERE id=?`, hc.id).state, 'held', 'active call hold refunded');
++  eq(points.balanceOf(a.id), 10, 'expired user balance');
++  const again = points.sweepExpiredHolds(50);
++  eq(again, 0, 'repeat sweep refunded');
++  eq(cnt('points_ledger', "user_id=? AND kind='turn_refund'", a.id), 1, 'repeat refund rows');
++  eq(points.auditWallet(a.id).consistent, true, 'audit A');
++  eq(points.auditWallet(c.id).consistent, true, 'audit C');
++  return '过期 held→refunded 一次；活跃通话 hold 保持 held；重复 sweep=0';
++});
++
++await test('GT-B-06', '记忆维修不触碰账务', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1');
++  const snap = () => JSON.stringify({
++    points: many(`SELECT user_id, balance, updated_at FROM points WHERE user_id=?`, a.id),
++    ledger: many(`SELECT * FROM points_ledger WHERE user_id=? ORDER BY id`, a.id),
++    audit: points.auditWallet(a.id),
++  });
++  const before = snap();
++  const m = insertMem(a.id, { avatarId: A1.id, content: '账务隔离测试记忆', origin: 'chat_extract', dedupKey: 'b6-1' });
++  const conv = models.openConversation(a.id, A1.id).id;
++  const q = tasks.enqueueChatExtractTask({ userId: a.id, avatarId: A1.id, conversationId: conv, assistantMessageId: uid('am'), userText: '记下来下周约定好去体检', known: [] });
++  tasks.processChatExtractTask(q.id);
++  db.backfillMemoryMappings(DB());
++  run(`UPDATE memory_item SET importance=10 WHERE id=?`, m.id);
++  const after = snap();
++  eq(after, before, 'points/ledger changed by memory maintenance');
++  assert(cnt('memory_item', 'user_id=?', a.id) >= 2 && cnt('memory_mapping', 'user_id=?', a.id) >= 2, 'memory side did not change');
++  return '余额/账本/对账逐项一致；仅记忆/映射/任务表变化';
++});
++
++/* ====================================================================== GT-F */
++
++await test('GT-F-01', '映射回填幂等', async () => {
++  const a = mkUser(), b = mkUser();
++  const A1 = mkAvatar(a.id, 'A1'), B1 = mkAvatar(b.id, 'B1');
++  const l1 = rawMemory(a.id, { avatarId: A1.id, content: '历史明确 avatar', source: 'user', origin: 'manual' });
++  const l2 = rawMemory(a.id, { avatarId: null, content: '历史缺失 origin 的手工全局', source: 'user', origin: null });
++  const l3 = rawMemory(a.id, { avatarId: null, content: '历史自动提取无 avatar', source: 'ai_extract', origin: 'chat_extract' });
++  const l4 = rawMemory(a.id, { avatarId: B1.id, content: '历史绑到别人数字人', source: 'user', origin: 'manual' });
++  const l5 = rawMemory(a.id, { avatarId: null, content: '已人工确认不覆盖', source: 'user', origin: 'manual' });
++  const l6 = rawMemory(a.id, { avatarId: A1.id, content: '已隔离不覆盖', source: 'user', origin: 'manual' });
++  addMapping({ userId: a.id, target: l5, scopeKind: 'global', avatarId: null, status: 'confirmed', evidenceType: 'manual_review', sourceId: 'manual-src', reason: '人工确认' });
++  addMapping({ userId: a.id, target: l6, scopeKind: 'global', avatarId: null, status: 'quarantined', evidenceType: 'manual_review', sourceId: 'quarantine-src', reason: '人工隔离' });
++  const r1 = db.backfillMemoryMappings(DB());
++  eq(r1.inserted, 4, 'first backfill inserted');
++  eq(r1.auto_confirmed, 2, 'first auto');
++  eq(r1.unresolved, 1, 'first unresolved');
++  eq(r1.quarantined, 1, 'first quarantined');
++  const snap = () => JSON.stringify(many(`SELECT * FROM memory_mapping WHERE user_id=? ORDER BY target_memory_id, id`, a.id));
++  const s1 = snap();
++  const r2 = db.backfillMemoryMappings(DB());
++  eq(r2.inserted, 0, 'second backfill inserted');
++  eq(snap(), s1, 'second backfill modified rows');
++  eq(mapStatus(l1)[0].status, 'auto_confirmed', 'l1');
++  eq(mapStatus(l2)[0].status, 'auto_confirmed', 'l2');
++  eq(mapStatus(l3)[0].status, 'unresolved', 'l3');
++  eq(mapStatus(l4)[0].status, 'quarantined', 'l4');
++  eq(mapStatus(l4)[0].scope_kind, 'global', 'l4 scope');
++  eq(mapStatus(l5)[0].status, 'confirmed', 'l5 overwritten');
++  eq(mapStatus(l6)[0].status, 'quarantined', 'l6 overwritten');
++  assert(mapStatus(l5)[0].reason === '人工确认' && mapStatus(l6)[0].reason === '人工隔离', 'manual reason overwritten');
++  return '首次插入 4(auto2/unresolved1/quarantined1)，二次插入 0 且逐行哈希一致';
++});
++
++await test('GT-F-02', '缺失/冲突映射默认拒绝注入', async () => {
++  const a = mkUser(), b = mkUser();
++  const A1 = mkAvatar(a.id, 'A1'), A2 = mkAvatar(a.id, 'A2'), B1 = mkAvatar(b.id, 'B1');
++  const u = sessionUser(a);
++  const C0 = '显式归属但尚未回填内容ZETA';
++  const C1 = '缺失映射无证据内容ALPHA', C2 = '冲突映射内容BETA', C3 = '幽灵数字人内容GAMMA', C4 = '跨用户认领内容DELTA';
++  const mA1Raw = rawMemory(a.id, { avatarId: A1.id, content: C0, source: 'user' });
++  const mMiss = rawMemory(a.id, { avatarId: null, source: 'ai_extract', origin: 'chat_extract', content: C1 });
++  const mConf = rawMemory(a.id, { avatarId: A1.id, content: C2, source: 'user' });
++  addMapping({ userId: a.id, target: mConf, scopeKind: 'avatar', avatarId: A1.id, sourceId: 'conf-1' });
++  addMapping({ userId: a.id, target: mConf, scopeKind: 'avatar', avatarId: A2.id, sourceId: 'conf-2' });
++  const mGhost = rawMemory(a.id, { avatarId: A1.id, content: C3, source: 'user' });
++  DB().exec('PRAGMA foreign_keys=OFF');
++  addMapping({ userId: a.id, target: mGhost, scopeKind: 'avatar', avatarId: 'ghost-avatar-id', sourceId: 'ghost-1' });
++  DB().exec('PRAGMA foreign_keys=ON');
++  const mCross = rawMemory(a.id, { avatarId: A1.id, content: C4, source: 'user' });
++  addMapping({ userId: a.id, target: mCross, scopeKind: 'avatar', avatarId: A1.id, sourceId: 'cross-1' });
++  addMapping({ userId: b.id, target: mCross, scopeKind: 'avatar', avatarId: A1.id, sourceId: 'cross-b', status: 'confirmed' });
++  // 回填前：缺映射（含显式 avatar）/冲突/幽灵/跨用户一律 0 注入
++  const p1 = promptFor(u, A1.id), p2 = promptFor(u, A2.id);
++  for (const c of [C0, C1, C2, C3, C4]) {
++    assert(!p1.prompt.includes(c), `A1 leaked ${c}`);
++    assert(!p2.prompt.includes(c), `A2 leaked ${c}`);
++  }
++  eq(p1.items.length, 0, 'A1 items not empty before backfill');
++  const views = models.listMemories(a.id, 50, null, {});
++  eq(views.find((x) => x.id === mMiss).mapping_status, 'unresolved', 'missing not shown unresolved');
++  eq(views.find((x) => x.id === mA1Raw).mapping_status, 'unresolved', 'missing explicit not shown unresolved');
++  eq(views.find((x) => x.id === mConf).mapping_status, 'quarantined', 'conflict not shown quarantined');
++  const conflicts = Number(one(`SELECT COUNT(*) AS n FROM (SELECT target_memory_id FROM memory_mapping GROUP BY target_memory_id HAVING COUNT(*) > 1)`)?.n ?? 0);
++  assert(conflicts >= 1, 'conflict count 0');
++  // 回填后：只有“显式 avatar_id 且属于本人”的 mA1Raw 可按证据自动确认；其余无证据/冲突/幽灵/跨用户仍不得注入
++  db.backfillMemoryMappings(DB());
++  eq(mapStatus(mA1Raw)[0].status, 'auto_confirmed', 'explicit avatar backfill');
++  eq(mapStatus(mMiss)[0].status, 'unresolved', 'no evidence backfill');
++  const after = models.memoriesForPrompt(a.id, A1.id);
++  for (const c of [C1, C2, C3, C4]) assert(!after.items.some((x) => x.content === c), `backfill admitted ${c}`);
++  assert(after.items.every((x) => [mA1Raw].includes(x.id)), 'unexpected allowed item: ' + JSON.stringify(after.items.map((x) => ({ id: x.id, content: x.content }))));
++  const pa = promptFor(u, A1.id).prompt;
++  for (const c of [C1, C2, C3, C4]) assert(!pa.includes(c), `prompt after backfill leaked ${c}`);
++  return '回填前 5 类全 0 注入；回填后仅显式证据 mA1 可注入，其余 4 类仍 0；缺失/冲突列表可见';
++});
++
++await test('GT-F-03', '原记忆删除级联与回填互斥', async () => {
++  const a = mkUser();
++  const A1 = mkAvatar(a.id, 'A1'), A2 = mkAvatar(a.id, 'A2');
++  const t1 = insertMem(a.id, { avatarId: A1.id, content: '级联目标 1' });
++  const t2 = insertMem(a.id, { avatarId: A2.id, content: '保留目标 2' });
++  const g = insertMem(a.id, { content: '保留全局目标' });
++  const before2 = mapStatus(t2.id).length + mapStatus(g.id).length;
++  models.deleteMemory(a.id, t1.id);
++  eq(cnt('memory_mapping', 'target_memory_id=?', t1.id), 0, 'mapping after memory delete');
++  models.deleteAvatar(a.id, A2.id);
++  eq(cnt('memory_item', 'id=?', t2.id), 0, 'avatar memory remains');
++  eq(cnt('memory_mapping', 'target_memory_id=?', t2.id), 0, 'avatar mapping remains');
++  eq(mapStatus(t2.id).length, 0, 'mapStatus t2');
++  eq(mapStatus(g.id).length, 1, 'global mapping changed');
++  const bf = db.backfillMemoryMappings(DB());
++  eq(bf.inserted, 0, 'backfill recreated mapping for deleted targets');
++  const orphans = Number(one(`SELECT COUNT(*) AS n FROM memory_mapping mp LEFT JOIN memory_item mi ON mi.id=mp.target_memory_id WHERE mp.user_id=? AND mi.id IS NULL`, a.id)?.n ?? 0)
++    + Number(one(`SELECT COUNT(*) AS n FROM memory_mapping mp LEFT JOIN user u ON u.id=mp.user_id WHERE mp.user_id=? AND u.id IS NULL`, a.id)?.n ?? 0)
++    + Number(one(`SELECT COUNT(*) AS n FROM memory_mapping mp LEFT JOIN avatar_profile ap ON ap.id=mp.avatar_id WHERE mp.user_id=? AND mp.scope_kind='avatar' AND (ap.id IS NULL OR ap.user_id <> mp.user_id)`, a.id)?.n ?? 0);
++  eq(orphans, 0, 'orphan mappings');
++  assert(before2 === 2, 'setup mapping count');
++  return '删记忆/删数字人映射级联清零；回填不重建；孤立映射=0';
++});
++
++/* ====================================================================== GT-R */
++
++await test('GT-R-01', '先过滤后排序/预算', async () => {
++  const a = mkUser(), b = mkUser();
++  const A1 = mkAvatar(a.id, 'A1'), A2 = mkAvatar(a.id, 'A2'), B1 = mkAvatar(b.id, 'B1');
++  const ua = sessionUser(a), ub = sessionUser(b);
++  const long = (s) => s + '，' + '补充细节'.repeat(28); // ~120+ 字，确保 200 预算只够 1 条
++  const Q = '海边灯塔散步';
++  const mG = insertMem(a.id, { content: long('全局记忆：' + Q + '旧事'), importance: 10, occurredAt: isoAgo(10 * 86_400_000) });
++  const m1 = insertMem(a.id, { avatarId: A1.id, content: long('A1 低分记忆：' + Q), importance: 0, occurredAt: isoAgo(200 * 86_400_000) });
++  const m2 = insertMem(a.id, { avatarId: A2.id, content: long('A2 最高分记忆：' + Q), importance: 100, occurredAt: iso() });
++  const mb = insertMem(b.id, { avatarId: B1.id, content: long('B1 记忆：' + Q), importance: 100, occurredAt: iso() });
++  const r = models.memoriesForPrompt(a.id, A1.id, { query: Q });
++  const ids = r.items.map((x) => x.id);
++  assert(r.items.length === 1, 'budget should keep exactly 1, got ' + r.items.length);
++  assert(ids.every((id) => id === mG.id || id === m1.id), 'disallowed id leaked: ' + ids.join(','));
++  assert(!ids.includes(m2.id) && !ids.includes(mb.id), 'A2/B1 leaked');
++  eq(r.omitted, 1, 'omitted leaked disallowed count (allowed=2, picked=1 => omitted=1)');
++  const p = chat.buildSystemPrompt(models.getAvatar(a.id, A1.id), ua, 'none', r.items, r.omitted, r.closed);
++  assert(!p.includes('A2 最高分记忆') && !p.includes('B1 记忆'), 'prompt leaked A2/B1');
++  assert(p.includes('另有 1 条'), 'prompt omitted count wrong');
++  const pb = chat.buildSystemPrompt(models.getAvatar(b.id, B1.id), ub, 'none', models.memoriesForPrompt(b.id, B1.id).items, 0, 0);
++  assert(!pb.includes('A1 低分记忆') && !pb.includes('全局记忆'), 'B prompt leaked A');
++  // 三消费方入参：提示词、follow-up 线索输入、排序/预算前的允许集都只含允许集
++  const allowedIds = new Set(ids);
++  const promptsInput = r.items;
++  const leadsInput = promptsInput; // chat 把 memoriesForPrompt().items 同时交给提示词与 pickFollowUpLeads
++  assert(promptsInput.every((x) => allowedIds.has(x.id)) && leadsInput.every((x) => allowedIds.has(x.id)), 'consumer inputs contain disallowed');
++  return `预算 200 仅留 1 条，只可能来自 A1+G；omitted=${r.omitted} 不泄露 A2/B1`;
++});
++
++/* ====================================================================== GT-DB */
++
++await test('GT-DB-01', 'm2-14/15/16 旧库升级幂等', async () => {
++  const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-golden-legacy-'));
++  const upDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-golden-up-'));
++  const failDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-golden-fail-'));
++  const prevData = process.env.DATA_DIR;
++  process.env.DATA_DIR = legacyDir;
++  let legacyMods;
++  try {
++    const ldb = await loadLib('db', ['models', 'auth'], 'goldlegacy');
++    const lmodels = await import(pathToFileURL(path.join(ROOT, '.tmp-lib-load-goldlegacy', 'db', 'models.mjs')).href);
++    const lauth = await import(pathToFileURL(path.join(ROOT, '.tmp-lib-load-goldlegacy', 'db', 'auth.mjs')).href);
++    const h = ldb.db();
++    const u = lauth.insertUser({ username: 'legacy-upgrade-user', passwordHash: 'x' });
++    const av = lmodels.insertAvatar({ userId: u.id, name: '旧数字人' });
++    lmodels.insertMemory({ userId: u.id, avatarId: av.id, content: '旧通话摘要记忆', origin: 'call_summary' });
++    lmodels.insertMemory({ userId: u.id, avatarId: av.id, content: '旧聊天自动整理记忆', origin: 'chat_extract' });
++    lmodels.insertMemory({ userId: u.id, content: '旧手工全局记忆', origin: 'manual' });
++    lmodels.insertMemory({ userId: u.id, content: '旧平台整理全局记忆', origin: 'manual' });
++    h.prepare(`UPDATE memory_item SET source='admin' WHERE content='旧平台整理全局记忆'`).run();
++    h.exec('PRAGMA wal_checkpoint(TRUNCATE)');
++    // 退回 m2-14/15/16 之前：去 m2-16 表/列，m2-15 两值 CHECK，m2-14 去 expires_at
++    h.exec('DROP TABLE memory_mapping');
++    h.exec('DROP TABLE memory_extract_task');
++    h.exec('DROP INDEX IF EXISTS ix_memory_scope');
++    h.exec(`
++      CREATE TABLE memory_item_old (
++        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
++        avatar_id TEXT REFERENCES avatar_profile(id) ON DELETE CASCADE, content TEXT NOT NULL,
++        source TEXT NOT NULL DEFAULT 'user' CHECK (source IN ('user','admin')),
++        occurred_at TEXT, category TEXT, tags TEXT,
++        follow_status TEXT NOT NULL DEFAULT 'pending' CHECK (follow_status IN ('pending','resolved','dropped')),
++        follow_updated_at TEXT, origin TEXT NOT NULL DEFAULT 'manual', dedup_key TEXT, conversation_id TEXT,
++        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
++      )`);
++    h.exec(`INSERT INTO memory_item_old SELECT id,user_id,avatar_id,content, CASE WHEN source='ai_extract' THEN 'user' ELSE source END, occurred_at,category,tags,follow_status,follow_updated_at,origin,dedup_key,conversation_id,created_at,updated_at FROM memory_item`);
++    h.exec('DROP TABLE memory_item');
++    h.exec('ALTER TABLE memory_item_old RENAME TO memory_item');
++    h.exec('DROP INDEX IF EXISTS ix_device_expires');
++    const devCols = h.prepare('PRAGMA table_info(device)').all().map((c) => c.name);
++    if (devCols.includes('expires_at')) h.exec('ALTER TABLE device DROP COLUMN expires_at');
++    h.prepare(`DELETE FROM schema_migration WHERE id IN ('m2-14-session-expiry','m2-15-memory-source-provenance','m2-16-memory-mapping-extract-task')`).run();
++    h.exec('PRAGMA wal_checkpoint(TRUNCATE)');
++    const oldSql = h.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_item'`).get().sql;
++    assert(!oldSql.includes('ai_extract'), 'legacy downgrade still has ai_extract');
++    assert(Number(h.prepare('SELECT COUNT(*) AS n FROM memory_item').get().n) === 4, 'legacy row count');
++    h.close();
++    fs.copyFileSync(path.join(legacyDir, 'micro-chat.db'), path.join(upDir, 'micro-chat.db'));
++    fs.copyFileSync(path.join(legacyDir, 'micro-chat.db'), path.join(failDir, 'micro-chat.db'));
++  } finally {
++    process.env.DATA_DIR = prevData;
++  }
++
++  // 失败回滚分支：预置同名 memory_src_rebuild 制造 m2-15 失败，验证整步回滚
++  {
++    const fdb = new DatabaseSync(path.join(failDir, 'micro-chat.db'));
++    fdb.exec('CREATE TABLE memory_src_rebuild (id TEXT)');
++    fdb.close();
++    process.env.DATA_DIR = failDir;
++    let failed = '';
++    try {
++      const fmod = await loadLib('db', [], 'goldfail');
++      try { fmod.db(); } catch (e) { failed = e.message; }
++    } finally { process.env.DATA_DIR = prevData; }
++    assert(failed.includes('m2-15-memory-source-provenance'), 'failure test did not fail at m2-15: ' + failed);
++    const chk = new DatabaseSync(path.join(failDir, 'micro-chat.db'));
++    const rows = Number(chk.prepare('SELECT COUNT(*) AS n FROM memory_item').get().n);
++    const applied = chk.prepare(`SELECT COUNT(*) AS n FROM schema_migration WHERE id='m2-15-memory-source-provenance'`).get().n;
++    const sql = chk.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_item'`).get().sql;
++    chk.close();
++    eq(rows, 4, 'failed upgrade lost rows');
++    eq(applied, 0, 'failed migration recorded');
++    assert(!sql.includes('ai_extract'), 'failed migration left partial new table');
++  }
++
++  // 升级副本：migrate 一次 → 校验 → 再 migrate 一次 no-op
++  process.env.DATA_DIR = upDir;
++  let udb, firstSnapshot, cols, idxs, masterSql, migIds, maps, sources, rowCount;
++  try {
++    udb = await loadLib('db', [], 'goldmig');
++    udb.db();
++    const h = udb.db();
++    cols = h.prepare('PRAGMA table_info(memory_item)').all().map((c) => c.name);
++    idxs = h.prepare(`SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='memory_item'`).all().map((x) => x.name);
++    masterSql = h.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_item'`).get().sql;
++    migIds = h.prepare(`SELECT id FROM schema_migration WHERE id IN ('m2-14-session-expiry','m2-15-memory-source-provenance','m2-16-memory-mapping-extract-task') ORDER BY id`).all().map((x) => x.id);
++    rowCount = Number(h.prepare('SELECT COUNT(*) AS n FROM memory_item').get().n);
++    sources = h.prepare('SELECT content, source FROM memory_item ORDER BY content').all();
++    maps = h.prepare('SELECT target_memory_id, status, scope_kind FROM memory_mapping ORDER BY target_memory_id').all();
++    firstSnapshot = JSON.stringify({
++      cols,
++      idxs: [...idxs].sort(),
++      mig: h.prepare('SELECT id FROM schema_migration ORDER BY id').all(),
++      mem: h.prepare('SELECT * FROM memory_item ORDER BY id').all(),
++      map: h.prepare('SELECT * FROM memory_mapping ORDER BY id').all(),
++      task: h.prepare('SELECT * FROM memory_extract_task ORDER BY id').all(),
++      dev: h.prepare('PRAGMA table_info(device)').all().map((c) => c.name),
++    });
++  } finally { process.env.DATA_DIR = prevData; }
++  eq(rowCount, 4, 'row count after upgrade');
++  assert(cols.includes('scope_status') && cols.includes('importance'), 'm2-16 columns missing: ' + cols.join(','));
++  assert(masterSql.includes("'ai_extract'"), 'source CHECK not upgraded');
++  for (const ix of ['ix_memory_user', 'ix_memory_avatar', 'ix_memory_user_status', 'ix_memory_user_category', 'ux_memory_dedup', 'ix_memory_user_conv']) {
++    assert(idxs.includes(ix), 'index missing: ' + ix);
++  }
++  eq(migIds.length, 3, 'migration records missing');
++  eq(sources.find((x) => x.content === '旧通话摘要记忆').source, 'ai_extract', 'call_summary source');
++  eq(sources.find((x) => x.content === '旧聊天自动整理记忆').source, 'ai_extract', 'chat_extract source');
++  eq(sources.find((x) => x.content === '旧手工全局记忆').source, 'user', 'manual source kept');
++  eq(sources.find((x) => x.content === '旧平台整理全局记忆').source, 'admin', 'admin source kept');
++  eq(maps.length, 4, 'backfilled mappings');
++  eq(maps.filter((x) => x.status === 'auto_confirmed').length, 3, 'auto confirmed map count');
++  eq(maps.filter((x) => x.status === 'unresolved').length, 1, 'unresolved map count');
++
++  process.env.DATA_DIR = upDir;
++  try {
++    const m2 = await loadLib('db', [], 'goldmig2');
++    m2.db();
++    const h2 = m2.db();
++    const second = JSON.stringify({
++      cols: h2.prepare('PRAGMA table_info(memory_item)').all().map((c) => c.name),
++      idxs: h2.prepare(`SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='memory_item'`).all().map((x) => x.name).sort(),
++      mig: h2.prepare('SELECT id FROM schema_migration ORDER BY id').all(),
++      mem: h2.prepare('SELECT * FROM memory_item ORDER BY id').all(),
++      map: h2.prepare('SELECT * FROM memory_mapping ORDER BY id').all(),
++      task: h2.prepare('SELECT * FROM memory_extract_task ORDER BY id').all(),
++      dev: h2.prepare('PRAGMA table_info(device)').all().map((c) => c.name),
++    });
++    eq(second, firstSnapshot, 'second migrate changed data/schema');
++  } finally { process.env.DATA_DIR = prevData; }
++
++  if (!process.env.QA_KEEP) {
++    await rmRetry(legacyDir);
++    await rmRetry(upDir);
++    await rmRetry(failDir);
++  }
++  return '旧库 4 行升级成功（列/CHECK/6 索引/回填=3 auto+1 unresolved）；二次 migrate 逐字段一致；失败分支整步回滚';
++});
++
++/* ====================================================================== 汇总 */
++
++const passed = results.filter((r) => r.pass).length;
++const failed = results.filter((r) => !r.pass);
++console.log(`\nSUMMARY total=${results.length} pass=${passed} fail=${failed.length} dataDir=${mainDir}`);
++if (failed.length) {
++  for (const f of failed) console.log(`FAILED: ${f.id} ${f.name} :: ${f.detail}`);
++}
++if (!process.env.QA_KEEP) {
++  for (const extra of ['goldlegacy', 'goldfail', 'goldmig', 'goldmig2']) {
++    await rmRetry(path.join(ROOT, `.tmp-lib-load-${extra}`));
++  }
++}
++process.exitCode = failed.length ? 1 : 0;
+diff --git a/scripts/qa-memory.mjs b/scripts/qa-memory.mjs
+index 75b5ac0..2f2e874 100644
+--- a/scripts/qa-memory.mjs
++++ b/scripts/qa-memory.mjs
+@@ -90,6 +90,8 @@ async function migrationBlock() {
+   // 把库退回 m2-06 之前的形状：删索引、删列、删迁移登记（模拟"升级前备份恢复出来的老库"）
+   dbFresh.run(`DROP INDEX IF EXISTS ix_memory_user_status`);
+   dbFresh.run(`DROP INDEX IF EXISTS ix_memory_user_category`);
++  // m2-16 新增的 ix_memory_scope 也引用 follow_status；回退 m2-06 前先移除，否则 DROP COLUMN 会被索引挡住
++  dbFresh.run(`DROP INDEX IF EXISTS ix_memory_scope`);
+   for (const col of ['follow_updated_at', 'follow_status', 'tags', 'category']) {
+     dbFresh.run(`ALTER TABLE memory_item DROP COLUMN ${col}`);
+   }
+diff --git a/scripts/qa-s01-s05.mjs b/scripts/qa-s01-s05.mjs
+new file mode 100644
+index 0000000..0780f92
+--- /dev/null
++++ b/scripts/qa-s01-s05.mjs
+@@ -0,0 +1,627 @@
++/**
++ * 阶段3 S-01 / S-02 / S-05 / S-03 最小修复专项验收（隔离 DATA_DIR / mock provider）
++ *
++ *   node scripts/qa-s01-s05.mjs
++ *
++ * 覆盖：
++ *   S-01 业务冲突计数 / 临时故障有限重试 / 永久错误直接死信 / 租约丢失与迟到返回
++ *   S-02 额度检查与写入同一事务；多进程并发不突破上限；嵌套 tx 共享事务边界
++ *   S-05 pending/leased 保留 payload；done/dead 清空；会话/消息/账号删除同步清理
++ *   S-03 启动恢复（导入不触发、构建期跳过、批次限制、过期租约接管、死信）
++ *        定时入口 scripts/extract-sweep.mjs（批次限制、租约、重试上限、死信）
++ */
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { spawn } from 'node:child_process';
++import { pathToFileURL } from 'node:url';
++import { randomBytes } from 'node:crypto';
++import { DatabaseSync } from 'node:sqlite';
++import { loadLib, ROOT, rmRetry } from './tslib.mjs';
++
++const TAG = 's01s05';
++const mainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-s01s05-'));
++const results = [];
++let seq = 0;
++const uid = (p = 's') => `${p}-${(seq += 1)}-${randomBytes(3).toString('hex')}`;
++const isoAgo = (ms) => new Date(Date.now() - ms).toISOString();
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++
++function log(id, name, pass, detail = '') {
++  results.push({ id, name, pass: !!pass, detail: String(detail).slice(0, 400) });
++  console.log(`${pass ? 'PASS' : 'FAIL'} | ${id} ${name}${detail ? ' | ' + String(detail).slice(0, 400) : ''}`);
++}
++async function test(id, name, fn) {
++  try {
++    const detail = await fn();
++    log(id, name, true, detail ?? '');
++  } catch (e) {
++    if (process.env.QA_STACK) console.error(e.stack);
++    log(id, name, false, `${e?.message ?? e}`);
++  }
++}
++function assert(cond, msg) {
++  if (!cond) throw new Error(msg || 'assertion failed');
++}
++function eq(a, b, msg) {
++  if (a !== b) throw new Error(`${msg || 'not equal'}: got ${JSON.stringify(a)}, want ${JSON.stringify(b)}`);
++}
++
++// 所有环境变量必须在首次 loadLib 之前设置
++process.env.DATA_DIR = mainDir;
++process.env.NODE_ENV = 'development';
++process.env.BAILIAN_API_KEY = '';
++process.env.LLM_PROVIDER = 'mock';
++process.env.ASR_PROVIDER = 'mock';
++process.env.TTS_PROVIDER = 'mock';
++process.env.CALL_ASR_PROVIDER = 'mock';
++process.env.CALL_TTS_PROVIDER = 'mock';
++process.env.YIBAN_EXTRACT_ENABLED = 'true';
++process.env.YIBAN_EXTRACT_LEASE_MS = '120000';
++process.env.YIBAN_EXTRACT_RETRY_BASE_MS = '0';
++process.env.YIBAN_EXTRACT_RETRY_CAP_MS = '1';
++process.env.MEMORY_ITEMS_LIMIT = '5';
++process.env.POINTS_SIGNUP_GRANT = '10';
++process.env.POINTS_TEXT_TURN = '2';
++process.env.POINTS_HOLD_EXPIRE_MIN = '30';
++process.env.RETENTION_LOW_BALANCE_DAYS = '7';
++process.env.CALL_SUMMARY_MAX_ATTEMPTS = '3';
++process.env.CALL_PURGE_GRACE_MIN = '15';
++process.env.SEED_DEMO = '0';
++
++const EXTRAS = [
++  'models', 'extract-tasks', 'call-summary', 'retention', 'account', 'auth', 'crypto',
++  'db', 'yiban-memory', 'config', 'providers/index', 'providers/types', 'errors',
++].filter((x) => x !== 'models');
++const entry = await loadLib('models', EXTRAS, TAG);
++const impCache = new Map();
++async function imp(name) {
++  if (name === 'models') return entry;
++  if (!impCache.has(name)) {
++    const key = name === 'providers' ? 'providers/index' : name;
++    const url = pathToFileURL(path.join(ROOT, `.tmp-lib-load-${TAG}`, 'models', `${key}.mjs`)).href;
++    impCache.set(name, await import(url));
++  }
++  return impCache.get(name);
++}
++const models = entry;
++const dbLib = await imp('db');
++const tasks = await imp('extract-tasks');
++const summary = await imp('call-summary');
++const retention = await imp('retention');
++const account = await imp('account');
++const auth = await imp('auth');
++const cryptoLib = await imp('crypto');
++const DB = () => dbLib.db();
++const one = (sql, ...a) => dbLib.get(sql, ...a);
++const many = (sql, ...a) => dbLib.all(sql, ...a);
++const run = (sql, ...a) => dbLib.run(sql, ...a);
++const cnt = (table, where = '1=1', ...a) => Number(one(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`, ...a)?.n ?? 0);
++const iso = (ms = 0) => new Date(Date.now() + ms).toISOString();
++
++DB(); // 先在父进程建库/迁移完成，避免并发子进程争抢首次迁移
++
++function mkUser() {
++  const username = uid('u');
++  return auth.insertUser({ username, passwordHash: 'x-test-hash' });
++}
++function mkAvatar(userId, name = 'A' + (++seq)) {
++  return models.insertAvatar({ userId, name });
++}
++function setup() {
++  const u = mkUser();
++  const av = mkAvatar(u.id);
++  const conv = models.openConversation(u.id, av.id);
++  return { u, av, conv };
++}
++function runNode(args, opts = {}) {
++  return new Promise((resolve) => {
++    const ch = spawn(process.execPath, args, {
++      cwd: opts.cwd ?? ROOT,
++      env: { ...process.env, ...(opts.env ?? {}) },
++      stdio: ['ignore', 'pipe', 'pipe'],
++    });
++    let out = '';
++    let err = '';
++    ch.stdout.on('data', (d) => { out += d; });
++    ch.stderr.on('data', (d) => { err += d; });
++    ch.on('close', (code) => resolve({ code, out, err }));
++  });
++}
++
++/* ====================================================================== S-01 */
++await test('S01-01', '业务冲突显式分支与计数：NOT_FOUND/重复/档满均不把任务打失败', async () => {
++  const { u, av, conv } = setup();
++  // 1) NOT_FOUND：会话不属于该用户/不存在
++  const qNotFound = tasks.enqueueChatExtractTask({
++    userId: u.id, avatarId: av.id, conversationId: 'conv-missing', assistantMessageId: uid('am'), userText: '下周三说好了去复查', known: [],
++  });
++  const r1 = tasks.processChatExtractTaskDetailed(qNotFound.id);
++  eq(r1.status, 'done', 'not_found task status');
++  eq(r1.business_skips.not_found, 1, 'not_found skip count');
++  eq(r1.inserted, 0, 'not_found inserted');
++  eq(tasks.getExtractTask(qNotFound.id).status, 'done', 'not_found task row');
++  eq(tasks.getExtractTask(qNotFound.id).payload_json, null, 'not_found payload cleared');
++
++  // 2) 重复：先写一轮，再换 sourceRef 用同一句话触发同 dedup_key
++  const text = '下周三说好了去复查';
++  const qFirst = tasks.enqueueChatExtractTask({
++    userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: text, known: [],
++  });
++  const r2 = tasks.processChatExtractTaskDetailed(qFirst.id);
++  eq(r2.status, 'done', 'first status');
++  assert(r2.inserted >= 1, 'first inserted should >=1: ' + JSON.stringify(r2));
++  const before = cnt('memory_item', 'user_id=? AND avatar_id=?', u.id, av.id);
++  const qDup = tasks.enqueueChatExtractTask({
++    userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: text, known: [],
++  });
++  const r3 = tasks.processChatExtractTaskDetailed(qDup.id);
++  eq(r3.status, 'done', 'duplicate status');
++  assert(r3.business_skips.duplicate >= 1, 'duplicate skip count: ' + JSON.stringify(r3));
++  eq(r3.inserted, 0, 'duplicate inserted');
++  eq(cnt('memory_item', 'user_id=? AND avatar_id=?', u.id, av.id), before, 'duplicate wrote memory');
++
++  // 3) 档满：填满该数字人 5 条额度后再提取一条不同内容
++  const fill = setup();
++  for (let i = 0; i < 5; i += 1) {
++    models.insertMemory({ userId: fill.u.id, avatarId: fill.av.id, content: `档满测试记忆-${i}` });
++  }
++  const qLimit = tasks.enqueueChatExtractTask({
++    userId: fill.u.id, avatarId: fill.av.id, conversationId: fill.conv.id, assistantMessageId: uid('am'), userText: '下个月说好了去体检', known: [],
++  });
++  const r4 = tasks.processChatExtractTaskDetailed(qLimit.id);
++  eq(r4.status, 'done', 'limit status');
++  eq(r4.business_skips.limit, 1, 'limit skip count');
++  eq(r4.inserted, 0, 'limit inserted');
++  eq(cnt('memory_item', 'user_id=? AND avatar_id=?', fill.u.id, fill.av.id), 5, 'limit exceeded');
++  return `not_found=1 duplicate=${r3.business_skips.duplicate} limit=1，全部 done 且计数明确`;
++});
++
++await test('S01-02', '临时故障记 last_error、保留 payload、有限重试后成功', async () => {
++  const { u, av, conv } = setup();
++  const phrase = '下周六约定好去看花展';
++  const q = tasks.enqueueChatExtractTask({
++    userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: phrase, known: [],
++  });
++  run(`CREATE TABLE IF NOT EXISTS _s01_fail_ctrl(flag INTEGER)`);
++  run(`DELETE FROM _s01_fail_ctrl`);
++  run(`INSERT INTO _s01_fail_ctrl(flag) VALUES(1)`);
++  run(`DROP TRIGGER IF EXISTS _s01_fail_mem`);
++  run(`CREATE TRIGGER _s01_fail_mem BEFORE INSERT ON memory_item WHEN (SELECT flag FROM _s01_fail_ctrl LIMIT 1)=1 BEGIN SELECT RAISE(ABORT,'database is locked'); END`);
++  let r1;
++  try {
++    r1 = tasks.processChatExtractTaskDetailed(q.id);
++  } finally {
++    run(`UPDATE _s01_fail_ctrl SET flag=0`);
++    run(`DROP TRIGGER IF EXISTS _s01_fail_mem`);
++  }
++  eq(r1.status, 'pending', 'transient status');
++  eq(r1.error_kind, 'transient', 'transient class');
++  const mid = tasks.getExtractTask(q.id);
++  eq(mid.status, 'pending', 'row pending');
++  eq(mid.attempts, 1, 'attempts after transient');
++  assert(mid.last_error && mid.last_error.includes('locked'), 'last_error not recorded: ' + mid.last_error);
++  assert(mid.payload_json && mid.payload_json.includes('复查') === false && mid.payload_json.includes('花展'), 'transient payload lost');
++  eq(cnt('memory_item', 'user_id=? AND avatar_id=?', u.id, av.id), 0, 'transient wrote partial memory');
++  const r2 = tasks.processChatExtractTaskDetailed(q.id);
++  eq(r2.status, 'done', 'retry status');
++  assert(r2.inserted >= 1, 'retry inserted');
++  const done = tasks.getExtractTask(q.id);
++  eq(done.status, 'done', 'row done');
++  eq(done.attempts, 2, 'attempts after success');
++  eq(done.payload_json, null, 'done payload not cleared');
++  assert(r2.business_skips && r2.inserted >= 1, 'detail counts missing');
++  return '第1次临时故障 pending+last_error+payload 保留；第2次成功 done+payload 清空';
++});
++
++await test('S01-03', '永久性错误直接死信（坏 payload / 非法 payload 不重试）', async () => {
++  const { u, av, conv } = setup();
++  const q = tasks.enqueueChatExtractTask({
++    userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下周三说好了去复查', known: [],
++  });
++  run(`UPDATE memory_extract_task SET payload_json='{bad-json', max_attempts=3 WHERE id=?`, q.id);
++  const r1 = tasks.processChatExtractTaskDetailed(q.id);
++  eq(r1.status, 'dead', 'bad json status');
++  eq(r1.error_kind, 'permanent', 'bad json class');
++  const dead = tasks.getExtractTask(q.id);
++  eq(dead.status, 'dead', 'row dead');
++  eq(dead.attempts, 1, 'permanent should dead on first attempt');
++  assert(dead.last_error && dead.last_error.length > 0, 'last_error missing');
++  eq(dead.payload_json, null, 'dead payload not cleared');
++  eq(tasks.processChatExtractTask(q.id), 'skipped', 'dead task reprocessed');
++
++  const q2 = tasks.enqueueChatExtractTask({
++    userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下个月说好了去体检', known: [],
++  });
++  run(`UPDATE memory_extract_task SET payload_json='[]', max_attempts=3 WHERE id=?`, q2.id);
++  const r2 = tasks.processChatExtractTaskDetailed(q2.id);
++  eq(r2.status, 'dead', 'array payload status');
++  eq(r2.error_kind, 'permanent', 'array payload class');
++  eq(tasks.getExtractTask(q2.id).payload_json, null, 'array dead payload not cleared');
++  eq(tasks.getExtractTask(q2.id).attempts, 1, 'array payload attempts');
++  return '坏 JSON 与非法 payload 首轮即 dead(attempts=1)、payload_json=null，不再重试';
++});
++
++await test('S01-04', '租约过期接管与旧进程迟到返回 lost，不覆写新结果', async () => {
++  const { u, av, conv } = setup();
++  const q = tasks.enqueueChatExtractTask({
++    userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下周三说好了去复查', known: [],
++  });
++  const old = tasks.claimExtractTask(q.id, { workerId: 'old-proc', leaseMs: 10 });
++  assert(old && old.token === 1, 'old claim failed');
++  await sleep(25);
++  const fresh = tasks.processChatExtractTaskDetailed(q.id, { leaseMs: 60000 });
++  eq(fresh.status, 'done', 'new worker status');
++  const tAfterFresh = tasks.getExtractTask(q.id);
++  eq(tAfterFresh.status, 'done', 'task should be done by new worker');
++  eq(tAfterFresh.lease_token, 2, 'token should be 2');
++  let lateCommitErr = null;
++  try {
++    tasks.commitExtractTask(q.id, old.token, () => { throw new Error('must not run'); });
++  } catch (e) {
++    lateCommitErr = e;
++  }
++  assert(lateCommitErr && lateCommitErr.name === 'LeaseLostError', 'late commit should throw LeaseLostError: ' + lateCommitErr);
++  const lateFail = tasks.failExtractTask(q.id, old.token, new Error('late transient'));
++  eq(lateFail, 'lost', 'late fail should be lost');
++  const final = tasks.getExtractTask(q.id);
++  eq(final.status, 'done', 'old worker overwrote status');
++  eq(final.lease_token, 2, 'token overwritten');
++  return '新进程 token2 done；旧进程 token1 commit 抛 LeaseLostError、fail 返回 lost，状态/token 不回退';
++});
++
++/* ====================================================================== S-02 */
++await test('S02-01', '额度检查与写入同事务：嵌套 tx 内不越界且外层回滚干净', async () => {
++  const { u, av } = setup();
++  let insideCount = -1;
++  let limitIssue = '';
++  dbLib.tx(() => {
++    for (let i = 0; i < 5; i += 1) {
++      models.insertMemory({ userId: u.id, avatarId: av.id, content: `嵌套事务记忆-${i}` });
++    }
++    try {
++      models.insertMemory({ userId: u.id, avatarId: av.id, content: '应被额度拒绝的第6条' });
++    } catch (e) {
++      limitIssue = e?.details?.[0]?.issue ?? '';
++    }
++    insideCount = Number(one(`SELECT COUNT(*) AS n FROM memory_item WHERE user_id=? AND avatar_id=?`, u.id, av.id).n);
++  });
++  eq(limitIssue, 'memory_limit', '6th insert should hit memory_limit');
++  eq(insideCount, 5, 'inside tx count');
++  eq(cnt('memory_item', 'user_id=? AND avatar_id=?', u.id, av.id), 5, 'committed count');
++
++  // 嵌套 tx 全部属于外层：外层抛错时必须整体回滚（包括额度检查看到的中间行）
++  const u2 = mkUser();
++  const av2 = mkAvatar(u2.id);
++  let rolled = false;
++  try {
++    dbLib.tx(() => {
++      for (let i = 0; i < 5; i += 1) {
++        models.insertMemory({ userId: u2.id, avatarId: av2.id, content: `待回滚记忆-${i}` });
++      }
++      const inside = Number(one(`SELECT COUNT(*) AS n FROM memory_item WHERE user_id=? AND avatar_id=?`, u2.id, av2.id).n);
++      eq(inside, 5, 'nested tx visibility');
++      throw new Error('outer rollback intent');
++    });
++  } catch (e) {
++    rolled = e.message.includes('outer rollback intent');
++  }
++  assert(rolled, 'outer tx did not throw');
++  eq(cnt('memory_item', 'user_id=? AND avatar_id=?', u2.id, av2.id), 0, 'nested writes survived outer rollback');
++  return '外层 tx 内 5 条成功、第6条 memory_limit；外层抛错后 5 条全部回滚为 0';
++});
++
++await test('S02-02', '多进程并发 insertMemory 不突破额度上限', async () => {
++  const { u, av } = setup();
++  const workerFile = path.join(mainDir, '_quota_worker.mjs');
++  const gateFile = path.join(mainDir, '_quota_gate');
++  fs.rmSync(gateFile, { force: true });
++  const modelsUrl = pathToFileURL(path.join(ROOT, `.tmp-lib-load-${TAG}`, 'models', 'models.mjs')).href;
++  fs.writeFileSync(
++    workerFile,
++    `import fs from 'node:fs';
++const { insertMemory } = await import(process.env.MODELS_URL);
++const gate = process.env.GATE_FILE;
++const deadline = Date.now() + 15000;
++while (!fs.existsSync(gate)) {
++  if (Date.now() > deadline) { console.log(JSON.stringify({ ok: false, code: 'GATE_TIMEOUT' })); process.exit(0); }
++  await new Promise((r) => setTimeout(r, 10));
++}
++try {
++  const row = insertMemory({ userId: process.env.USER_ID, avatarId: process.env.AVATAR_ID, content: process.env.CONTENT });
++  console.log(JSON.stringify({ ok: true, id: row.id }));
++} catch (e) {
++  console.log(JSON.stringify({ ok: false, code: e?.code ?? null, issue: e?.details?.[0]?.issue ?? null, message: e?.message ?? String(e) }));
++}
++`,
++  );
++  const N = 8;
++  const kids = [];
++  for (let i = 0; i < N; i += 1) {
++    kids.push(
++      runNode([workerFile], {
++        env: {
++          MODELS_URL: modelsUrl,
++          GATE_FILE: gateFile,
++          USER_ID: u.id,
++          AVATAR_ID: av.id,
++          CONTENT: `并发写入-${i}`,
++        },
++      }),
++    );
++  }
++  await sleep(150);
++  fs.writeFileSync(gateFile, 'go');
++  const outs = await Promise.all(kids);
++  const parsed = outs.map((r) => {
++    try { return JSON.parse((r.out.match(/\{[\s\S]*\}/) || ['{}'])[0]); } catch { return { ok: false, code: 'PARSE', raw: r.out, err: r.err }; }
++  });
++  const okCount = parsed.filter((x) => x.ok).length;
++  const limitCount = parsed.filter((x) => !x.ok && (x.issue === 'memory_limit' || String(x.message ?? '').includes('最多保存'))).length;
++  const unexpected = parsed.filter((x) => !x.ok && !(x.issue === 'memory_limit' || String(x.message ?? '').includes('最多保存')));
++  eq(unexpected.length, 0, 'unexpected concurrent errors: ' + JSON.stringify(unexpected));
++  eq(okCount, 5, 'successful inserts should equal limit');
++  eq(limitCount, 3, 'rejected inserts should be limit errors');
++  eq(cnt('memory_item', 'user_id=? AND avatar_id=?', u.id, av.id), 5, 'DB count exceeded limit');
++  return `8 进程同时起跑：${okCount} 成功 + ${limitCount} memory_limit，库内恰好 5 条`;
++});
++
++/* ====================================================================== S-05 */
++await test('S05-01', 'payload 生命周期：pending/leased 保留，done/dead 真正清空', async () => {
++  const { u, av, conv } = setup();
++  const phrase = '下周三说好了去复查';
++  const q = tasks.enqueueChatExtractTask({ userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: phrase, known: [] });
++  const pending = tasks.getExtractTask(q.id);
++  assert(pending.status === 'pending' && pending.payload_json && pending.payload_json.includes('复查'), 'pending payload missing');
++
++  const claimed = tasks.claimExtractTask(q.id, { workerId: 'hold', leaseMs: 600000 });
++  assert(claimed, 'claim failed');
++  const leased = tasks.getExtractTask(q.id);
++  assert(leased.status === 'leased' && leased.payload_json && leased.payload_json.includes('复查'), 'leased payload missing');
++  // 未过期租约与未到期 pending 都不能被扫描提前清理/处理
++  run(`UPDATE memory_extract_task SET next_run_at=? WHERE id=?`, iso(3_600_000), q.id);
++  const sw = tasks.sweepExtractTasks({ limit: 10 });
++  eq(sw.scanned, 0, 'active leased task should not be scanned');
++  const stillLeased = tasks.getExtractTask(q.id);
++  assert(stillLeased.payload_json && stillLeased.payload_json.includes('复查'), 'sweep cleared leased payload');
++  tasks.commitExtractTask(q.id, claimed.token, () => {});
++  const done = tasks.getExtractTask(q.id);
++  eq(done.status, 'done', 'commit status');
++  eq(done.payload_json, null, 'done payload_json should be SQL NULL');
++  eq(one(`SELECT payload_json FROM memory_extract_task WHERE id=?`, q.id).payload_json, null, 'raw done payload not null');
++
++  // 临时失败 pending 保留 payload
++  const q2 = tasks.enqueueChatExtractTask({ userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下个月说好了去体检', known: [] });
++  run(`CREATE TABLE IF NOT EXISTS _s05_fail_ctrl(flag INTEGER)`);
++  run(`DELETE FROM _s05_fail_ctrl`);
++  run(`INSERT INTO _s05_fail_ctrl(flag) VALUES(1)`);
++  run(`DROP TRIGGER IF EXISTS _s05_fail_mem`);
++  run(`CREATE TRIGGER _s05_fail_mem BEFORE INSERT ON memory_item WHEN (SELECT flag FROM _s05_fail_ctrl LIMIT 1)=1 BEGIN SELECT RAISE(ABORT,'database is locked'); END`);
++  let rf;
++  try {
++    rf = tasks.processChatExtractTaskDetailed(q2.id);
++  } finally {
++    run(`DROP TRIGGER IF EXISTS _s05_fail_mem`);
++    run(`UPDATE _s05_fail_ctrl SET flag=0`);
++  }
++  eq(rf.status, 'pending', 'transient fail status');
++  const retryTask = tasks.getExtractTask(q2.id);
++  assert(retryTask.payload_json && retryTask.payload_json.includes('体检'), 'retry pending payload should be retained');
++
++  // 耗尽 retry -> dead 清空 payload
++  run(`CREATE TRIGGER IF NOT EXISTS _s05_dead_trig BEFORE INSERT ON memory_item WHEN (SELECT flag FROM _s05_fail_ctrl LIMIT 1)=1 BEGIN SELECT RAISE(ABORT,'database is locked'); END`);
++  run(`UPDATE _s05_fail_ctrl SET flag=1`);
++  let rd;
++  try {
++    rd = tasks.processChatExtractTaskDetailed(q2.id);
++  } finally {
++    run(`DROP TRIGGER IF EXISTS _s05_dead_trig`);
++    run(`UPDATE _s05_fail_ctrl SET flag=0`);
++  }
++  const dead = tasks.getExtractTask(q2.id);
++  eq(dead.status, 'dead', 'exhausted should dead');
++  eq(rd.status, 'dead', 'exhausted status detail');
++  eq(dead.payload_json, null, 'dead payload_json should be SQL NULL');
++  eq(one(`SELECT payload_json FROM memory_extract_task WHERE id=?`, q2.id).payload_json, null, 'raw dead payload not null');
++  return 'pending/leased/重试 pending 保留 payload；done 与 dead 的 payload_json 实测均为 null';
++});
++
++await test('S05-02', '用户删除会话/消息/账号时同步清关联 payload，保留其他任务原文', async () => {
++  // 1) deleteEmptyConversation
++  const { u, av, conv } = setup();
++  const q1 = tasks.enqueueChatExtractTask({ userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '空会话删除前原话', known: [] });
++  run(`UPDATE memory_extract_task SET next_run_at=? WHERE id=?`, iso(3_600_000), q1.id);
++  eq(models.deleteEmptyConversation(u.id, conv.id), true, 'deleteEmptyConversation returned false');
++  eq(tasks.getExtractTask(q1.id).payload_json, null, 'empty conv task payload not cleared');
++  eq(tasks.getExtractTask(q1.id).status, 'pending', 'empty conv task row should remain');
++
++  // 2) purgeCallConversation（用户删除/通话清理临时对话）
++  const s2 = setup();
++  const callId = uid('call');
++  run(
++    `INSERT INTO call_session (id,user_id,avatar_id,conversation_id,status,end_reason,started_at,ended_at,turns,asr_sec,tts_chars,points_charged,points_refunded,created_at,settled_at,summary_status,summary_attempts,purge_status)
++     VALUES (?,?,?,?,'ended','hangup',?,?,1,0,0,0,0,?,?, 'done',0,'pending')`,
++    callId, s2.u.id, s2.av.id, s2.conv.id, isoAgo(60_000), isoAgo(30_000), isoAgo(60_000), isoAgo(30_000),
++  );
++  models.insertMessage({ conversationId: s2.conv.id, role: 'user', content: '通话临时原话', inputMode: 'text', replyMode: 'text_only', requestId: uid('rid'), status: 'completed', createdAt: iso() });
++  const q2 = tasks.enqueueChatExtractTask({ userId: s2.u.id, avatarId: s2.av.id, conversationId: s2.conv.id, assistantMessageId: uid('am'), userText: '通话临时原话', known: [] });
++  run(`UPDATE memory_extract_task SET next_run_at=? WHERE id=?`, iso(3_600_000), q2.id);
++  eq(summary.purgeCallConversation(callId, { force: true }), true, 'purgeCallConversation false');
++  eq(tasks.getExtractTask(q2.id).payload_json, null, 'call conv task payload not cleared');
++  eq(cnt('conversation', 'id=?', s2.conv.id), 0, 'call conversation remains');
++
++  // 3) 账号注销（deleteAccount）
++  const s3 = setup();
++  const q3 = tasks.enqueueChatExtractTask({ userId: s3.u.id, avatarId: s3.av.id, conversationId: s3.conv.id, assistantMessageId: uid('am'), userText: '注销账号前原话', known: [] });
++  const hash = await cryptoLib.hashPassword('S01S05Pass123');
++  run(`UPDATE user SET password_hash=?, password_algo='argon2id' WHERE id=?`, hash, s3.u.id);
++  await account.deleteAccount({ userId: s3.u.id, password: 'S01S05Pass123', reason: null, req: new Request('http://127.0.0.1/x') });
++  eq(cnt('memory_extract_task', 'id=?', q3.id), 0, 'account delete task row remains');
++  eq(cnt('memory_extract_task', 'user_id=?', s3.u.id), 0, 'account delete user tasks remain');
++
++  // 4) 保留期删除消息/空会话，且不动未到期任务与其他任务
++  const s4 = setup();
++  const oldConv = models.openConversation(s4.u.id, s4.av.id);
++  const oldMsg = models.insertMessage({ conversationId: oldConv.id, role: 'user', content: '保留期到期原话', inputMode: 'text', replyMode: 'text_only', requestId: uid('rid'), status: 'completed', createdAt: isoAgo(5 * 86_400_000) });
++  run(`UPDATE conversation SET updated_at=? WHERE id=?`, isoAgo(5 * 86_400_000), oldConv.id);
++  const q4 = tasks.enqueueChatExtractTask({ userId: s4.u.id, avatarId: s4.av.id, conversationId: oldConv.id, assistantMessageId: oldMsg.id, userText: '保留期到期原话', known: [] });
++  run(`UPDATE memory_extract_task SET next_run_at=? WHERE id=?`, iso(3_600_000), q4.id);
++
++  const oldEmpty = models.openConversation(s4.u.id, s4.av.id);
++  run(`UPDATE conversation SET updated_at=? WHERE id=?`, isoAgo(5 * 86_400_000), oldEmpty.id);
++  const q4b = tasks.enqueueChatExtractTask({ userId: s4.u.id, avatarId: s4.av.id, conversationId: oldEmpty.id, assistantMessageId: uid('am'), userText: '保留期到期空会话原话', known: [] });
++  run(`UPDATE memory_extract_task SET next_run_at=? WHERE id=?`, iso(3_600_000), q4b.id);
++
++  const keep = setup();
++  const qKeep = tasks.enqueueChatExtractTask({ userId: keep.u.id, avatarId: keep.av.id, conversationId: keep.conv.id, assistantMessageId: uid('am'), userText: '仍在执行前应保留的原话', known: [] });
++  run(`UPDATE memory_extract_task SET next_run_at=? WHERE id=?`, iso(3_600_000), qKeep.id);
++
++  retention.runRetention({ chatDays: 1, logDays: 9999, auditDays: 9999, timbreDays: 9999, callDays: 9999, lowBalanceDays: 9999, batch: 100 });
++  eq(cnt('message', 'id=?', oldMsg.id), 0, 'old message not deleted');
++  eq(cnt('conversation', 'id=?', oldConv.id), 0, 'old conv not deleted');
++  eq(cnt('conversation', 'id=?', oldEmpty.id), 0, 'old empty conv not deleted');
++  eq(tasks.getExtractTask(q4.id).payload_json, null, 'retention deleted message payload not cleared');
++  eq(tasks.getExtractTask(q4b.id).payload_json, null, 'retention deleted conv payload not cleared');
++  const keptTask = tasks.getExtractTask(qKeep.id);
++  assert(keptTask.status === 'pending' && keptTask.payload_json && keptTask.payload_json.includes('保留'), 'unrelated pending payload was cleared early');
++  return '空会话/通话临时对话/注销/保留期消息与会话删除均清 payload；未到期及无关 pending 任务原文保留';
++});
++
++/* ====================================================================== S-03 */
++await test('S03-01', '导入 extract-tasks 不触发恢复；构建期/禁用开关跳过恢复', async () => {
++  const { u, av, conv } = setup();
++  const q1 = tasks.enqueueChatExtractTask({ userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下周三说好了去复查', known: [] });
++  const q2 = tasks.enqueueChatExtractTask({ userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下个月说好了去体检', known: [] });
++  const tasksUrl = pathToFileURL(path.join(ROOT, `.tmp-lib-load-${TAG}`, 'models', 'extract-tasks.mjs')).href;
++  const imp = await runNode(['--input-type=module', '-e', `await import(${JSON.stringify(tasksUrl)}); console.log('IMPORT_ONLY');`]);
++  eq(imp.code, 0, 'import-only child failed: ' + imp.err);
++  assert(imp.out.includes('IMPORT_ONLY'), 'import-only child output missing');
++  eq(tasks.getExtractTask(q1.id).status, 'pending', 'import-only changed q1');
++  eq(tasks.getExtractTask(q2.id).status, 'pending', 'import-only changed q2');
++
++  const buildRes = tasks.startupExtractRecovery({ limit: 1, env: { ...process.env, NEXT_PHASE: 'phase-production-build' } });
++  eq(buildRes.ran, false, 'build phase should skip');
++  eq(buildRes.reason, 'build_or_export', 'build phase reason');
++  const disabledRes = tasks.startupExtractRecovery({ limit: 1, env: { ...process.env, EXTRACT_STARTUP_RECOVERY: '0' } });
++  eq(disabledRes.ran, false, 'disabled should skip');
++  eq(disabledRes.reason, 'disabled', 'disabled reason');
++  eq(tasks.getExtractTask(q1.id).status, 'pending', 'build/disabled changed q1');
++  eq(tasks.getExtractTask(q2.id).status, 'pending', 'build/disabled changed q2');
++  // 把这两条推到未来，避免干扰后面的 S03-02 / S03-03 批次断言
++  run(`UPDATE memory_extract_task SET next_run_at=? WHERE id IN (?,?)`, iso(3_600_000), q1.id, q2.id);
++  return '仅导入模块 0 副作用；NEXT_PHASE=phase-production-build 与 EXTRACT_STARTUP_RECOVERY=0 均直接跳过';
++});
++
++await test('S03-02', '启动恢复小批量：批次上限、过期租约接管、耗尽死信', async () => {
++  const { u, av, conv } = setup();
++  const q1 = tasks.enqueueChatExtractTask({ userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下周三说好了去复查', known: [] });
++  const q2 = tasks.enqueueChatExtractTask({ userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下个月说好了去体检', known: [] });
++  const env = { ...process.env };
++  delete env.NEXT_PHASE;
++  delete env.EXTRACT_STARTUP_RECOVERY;
++
++  const first = tasks.startupExtractRecovery({ limit: 1, env });
++  eq(first.ran, true, 'startup should run');
++  eq(first.scanned, 1, 'startup batch limit');
++  eq(first.done, 1, 'startup first done');
++  const statusesFirst = [tasks.getExtractTask(q1.id).status, tasks.getExtractTask(q2.id).status].sort();
++  eq(statusesFirst.join(','), 'done,pending', 'first batch should leave one pending');
++  const second = tasks.startupExtractRecovery({ limit: 10, env });
++  eq(second.done, 1, 'second startup done');
++  eq(tasks.getExtractTask(q1.id).status === 'done' && tasks.getExtractTask(q2.id).status === 'done', true, 'both done after second batch');
++
++  // 过期 leased 任务由启动恢复接管（attempts+1、token+1）
++  const qLease = tasks.enqueueChatExtractTask({ userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下周日约定好一起去公园', known: [] });
++  const stale = tasks.claimExtractTask(qLease.id, { workerId: 'dead-proc', leaseMs: 10 });
++  assert(stale && stale.token === 1, 'stale claim failed');
++  await sleep(25);
++  const leaseRes = tasks.startupExtractRecovery({ limit: 10, env });
++  assert(leaseRes.scanned >= 1 && leaseRes.done >= 1, 'startup did not recover expired lease: ' + JSON.stringify(leaseRes));
++  const leaseRow = tasks.getExtractTask(qLease.id);
++  eq(leaseRow.status, 'done', 'expired lease not done');
++  eq(leaseRow.attempts, 2, 'expired lease attempts');
++  eq(leaseRow.lease_token, 2, 'expired lease token');
++
++  // 耗尽次数的未终态任务在启动恢复里被 reap 成 dead 并清 payload
++  const qExhausted = tasks.enqueueExtractTask({
++    userId: u.id, avatarId: av.id, conversationId: conv.id, taskType: 'chat_extract', sourceRef: uid('am'), origin: 'chat_extract',
++    payload: { userText: '这条任务已耗尽次数', known: [] }, maxAttempts: 2, attempts: 2,
++  });
++  assert(tasks.getExtractTask(qExhausted.id).payload_json !== null, 'setup exhausted payload expected');
++  const reapRes = tasks.startupExtractRecovery({ limit: 10, env });
++  assert(reapRes.dead >= 1, 'startup did not reap exhausted: ' + JSON.stringify(reapRes));
++  const exRow = tasks.getExtractTask(qExhausted.id);
++  eq(exRow.status, 'dead', 'exhausted row not dead');
++  eq(exRow.payload_json, null, 'exhausted payload not cleared');
++  return '批次上限 limit=1 生效（1 done + 1 pending）；过期租约 attempts=2/token=2；attempts=max 的 pending 被 reap 为 dead 且 payload=null';
++});
++
++await test('S03-03', '独立定时脚本 scripts/extract-sweep.mjs：批次限制/租约/死信真实子进程', async () => {
++  const { u, av, conv } = setup();
++  const baseEnv = {
++    DATA_DIR: mainDir,
++    NODE_ENV: 'development',
++    BAILIAN_API_KEY: '',
++    LLM_PROVIDER: 'mock', ASR_PROVIDER: 'mock', TTS_PROVIDER: 'mock', CALL_ASR_PROVIDER: 'mock', CALL_TTS_PROVIDER: 'mock',
++    YIBAN_EXTRACT_ENABLED: 'true', YIBAN_EXTRACT_LEASE_MS: '120000', YIBAN_EXTRACT_RETRY_BASE_MS: '0', YIBAN_EXTRACT_RETRY_CAP_MS: '1',
++    MEMORY_ITEMS_LIMIT: '5', SEED_DEMO: '0', EXTRACT_STARTUP_RECOVERY: '0',
++  };
++  const q1 = tasks.enqueueChatExtractTask({ userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下周三说好了去复查', known: [] });
++  const q2 = tasks.enqueueChatExtractTask({ userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下个月说好了去体检', known: [] });
++
++  const c1 = await runNode(['scripts/extract-sweep.mjs', '--limit=1', '--json'], { env: baseEnv });
++  eq(c1.code, 0, 'sweep script first exit ' + c1.code + ' stderr=' + c1.err);
++  const j1 = JSON.parse(c1.out.trim().split(/\r?\n/).filter(Boolean).pop());
++  eq(j1.scanned, 1, 'script limit=1 scanned');
++  eq(j1.done, 1, 'script limit=1 done');
++  eq([tasks.getExtractTask(q1.id).status, tasks.getExtractTask(q2.id).status].sort().join(','), 'done,pending', 'script batch limit state');
++
++  const c2 = await runNode(['scripts/extract-sweep.mjs', '--limit=10', '--json'], { env: baseEnv });
++  eq(c2.code, 0, 'sweep script second exit ' + c2.code + ' stderr=' + c2.err);
++  const j2 = JSON.parse(c2.out.trim().split(/\r?\n/).filter(Boolean).pop());
++  eq(j2.done, 1, 'script second run done');
++  eq(tasks.getExtractTask(q2.id).status, 'done', 'q2 not done');
++
++  // 过期租约接管
++  const qLease = tasks.enqueueChatExtractTask({ userId: u.id, avatarId: av.id, conversationId: conv.id, assistantMessageId: uid('am'), userText: '下周日约定好一起去公园', known: [] });
++  const stale = tasks.claimExtractTask(qLease.id, { workerId: 'dead-proc', leaseMs: 10 });
++  assert(stale && stale.token === 1, 'stale claim failed');
++  await sleep(25);
++  const c3 = await runNode(['scripts/extract-sweep.mjs', '--limit=10', '--json'], { env: baseEnv });
++  eq(c3.code, 0, 'sweep script lease exit ' + c3.code + ' stderr=' + c3.err);
++  const j3 = JSON.parse(c3.out.trim().split(/\r?\n/).filter(Boolean).pop());
++  assert(j3.done >= 1, 'script did not recover expired lease: ' + JSON.stringify(j3));
++  const lrow = tasks.getExtractTask(qLease.id);
++  eq(lrow.status, 'done', 'script lease row status');
++  eq(lrow.attempts, 2, 'script lease attempts');
++  eq(lrow.lease_token, 2, 'script lease token');
++
++  // 重试耗尽 pending -> dead + payload 清空
++  const qEx = tasks.enqueueExtractTask({
++    userId: u.id, avatarId: av.id, conversationId: conv.id, taskType: 'chat_extract', sourceRef: uid('am'), origin: 'chat_extract',
++    payload: { userText: '脚本应清理的耗尽任务', known: [] }, maxAttempts: 2, attempts: 2,
++  });
++  const c4 = await runNode(['scripts/extract-sweep.mjs', '--limit=10', '--json'], { env: baseEnv });
++  eq(c4.code, 0, 'sweep script reap exit ' + c4.code + ' stderr=' + c4.err);
++  const j4 = JSON.parse(c4.out.trim().split(/\r?\n/).filter(Boolean).pop());
++  assert(j4.dead >= 1, 'script did not reap exhausted: ' + JSON.stringify(j4));
++  const exRow = tasks.getExtractTask(qEx.id);
++  eq(exRow.status, 'dead', 'script exhausted row');
++  eq(exRow.payload_json, null, 'script exhausted payload');
++  return `子进程 limit=1 首轮 scanned=1/done=1 留下 1 pending；第二轮补齐；过期租约 token2 attempts2 done；耗尽任务 dead+payload=null`;
++});
++
++// —— 汇总 ——
++const failed = results.filter((r) => !r.pass);
++console.log(`SUMMARY total=${results.length} pass=${results.length - failed.length} fail=${failed.length} dataDir=${mainDir}`);
++if (failed.length) {
++  console.log('FAILED: ' + failed.map((f) => `${f.id} ${f.name} :: ${f.detail}`).join(' | '));
++}
++// 只清理本脚本创建的临时目录（隔离 DATA_DIR + 本次 loadLib tag）；失败时保留供排查
++if (!failed.length) {
++  try { DB().close?.(); } catch { /* noop */ }
++  await rmRetry(mainDir, 'mc-s01s05', 4);
++  await rmRetry(path.join(ROOT, `.tmp-lib-load-${TAG}`), `.tmp-lib-load-${TAG}`, 4);
++  await rmRetry(path.join(ROOT, '.tmp-lib-load-extractSweep'), '.tmp-lib-load-extractSweep', 4);
++}
++process.exit(failed.length ? 1 : 0);
+diff --git a/scripts/qa-yiban.mjs b/scripts/qa-yiban.mjs
+index 682a557..c9b93e0 100644
+--- a/scripts/qa-yiban.mjs
++++ b/scripts/qa-yiban.mjs
+@@ -247,8 +247,10 @@ log('[P/源码钉] memory_item 全仓库仍只有一处写入点（忆伴没有
+ })(), '');
+ log('[P/源码钉] 忆伴三个模块都不 import 服务端依赖（前端能用同一份定义校验）', !/from '@\/lib\/(db|config|auth)'/.test(fs.readFileSync(path.join(ROOT, 'lib', 'yiban-companion.ts'), 'utf8')) && !/from '@\/lib\//.test(fs.readFileSync(path.join(ROOT, 'lib', 'yiban-prompt.ts'), 'utf8')) && !/^\s*import .*from/m.test(fs.readFileSync(path.join(ROOT, 'lib', 'yiban-memory.ts'), 'utf8')), '');
+ log('[P/源码钉] 聊天里的自动整理走 models.insertMemory 那一处写入点，且带 origin 与幂等键', (() => {
+-  const src = fs.readFileSync(path.join(ROOT, 'lib', 'chat.ts'), 'utf8');
+-  return has(src, 'extractChatNotes(') && has(src, 'insertMemory(') && has(src, 'EXTRACT_ORIGIN') && has(src, 'noteDedupKey(') && !/INSERT INTO memory_item/.test(src);
++  const chatSrc = fs.readFileSync(path.join(ROOT, 'lib', 'chat.ts'), 'utf8');
++  const taskSrc = fs.readFileSync(path.join(ROOT, 'lib', 'extract-tasks.ts'), 'utf8');
++  // 聊天侧只入队（extract-tasks），实际提取写记忆在 extract-tasks.ts 中仍只调用 models.insertMemory
++  return has(chatSrc, 'enqueueChatExtractTask(') && has(taskSrc, 'extractChatNotes(') && has(taskSrc, 'insertMemory(') && has(taskSrc, 'EXTRACT_ORIGIN') && has(taskSrc, 'noteDedupKey(') && !/INSERT INTO memory_item/.test(chatSrc) && !/INSERT INTO memory_item/.test(taskSrc);
+ })(), '');
+ log('[P/源码钉] 建人与改档案都过一遍 keepAutoMemorySwitch（账号级开关不会被向导草稿悄悄带回默认）', (() => {
+   const a = fs.readFileSync(path.join(ROOT, 'app', 'api', 'v1', 'avatars', 'route.ts'), 'utf8');

@@ -1,0 +1,28 @@
+{
+  "round": "2026-12-25-stage3-s01-s05",
+  "base_head": "5f20d2a4b78bf311be3892c6f1b2d933083cd577",
+  "baseline_tag": "pre-rectify-20261225",
+  "audit_commit": null,
+  "audit_commit_note": "自引用限制：本文件随审查覆盖层提交一同发布，无法在内容中写入本次提交自身 SHA；精确 commit hash 以公开仓库 main 的 HEAD 与交付报告为准。版本映射：私有审查 commit 4d080b18531dd0c3df1028e8fce9af70d49d79e4；私有代码快照 e869ef69caf1ed4d8c6164af59b61af835805fb9；公开镜像原根提交 8db50a57a18e27f6fb22fc54bbce0b1831d5c152。",
+  "timestamp": "2026-12-25T20:12:08+08:00",
+  "files": [
+    {
+      "path": "audit/latest/SUMMARY.md",
+      "bytes": 6917
+    },
+    {
+      "path": "audit/latest/CORE-DIFF.patch",
+      "bytes": 173886
+    },
+    {
+      "path": "audit/latest/SHA256SUMS",
+      "bytes": 275
+    }
+  ],
+  "files_note": "files 列出本目录非自身文件及字节数；index.json 自身由 audit/latest/SHA256SUMS 覆盖。",
+  "sha256": {
+    "audit/latest/SUMMARY.md": "d7d36e87c1d2b3c03756b51c27a8aa13849727d7d7341af32b209358e3b9ae4a",
+    "audit/latest/CORE-DIFF.patch": "73b33b9556fed5c54a5bd25f481e6351f8328a5ee86054d0d140404985c2e2d2"
+  },
+  "sha256_note": "sha256 列出载荷文件（不含自引用）；audit/latest/SHA256SUMS 覆盖 SUMMARY.md、CORE-DIFF.patch、index.json 三个文件且不包含自身。"
+}
