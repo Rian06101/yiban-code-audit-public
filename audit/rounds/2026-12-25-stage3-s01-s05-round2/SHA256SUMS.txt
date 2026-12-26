@@ -1,0 +1,26 @@
+# SHA-256 checksums — round 2026-12-25-stage3-s01-s05-round2 (delivery date 2026-12-26)
+#
+# Verification (run from the public repository root):
+#   sha256sum -c audit/rounds/2026-12-25-stage3-s01-s05-round2/SHA256SUMS.txt
+#
+# Covered files (paths relative to the repository root):
+#   audit/rounds/2026-12-25-stage3-s01-s05-round2/CODE-CONTEXT.md
+#   audit/rounds/2026-12-25-stage3-s01-s05-round2/OPEN-ISSUES.md
+#   audit/LATEST.md
+#   audit/round-index.md
+# This file (SHA256SUMS.txt) does not list its own hash (a file cannot contain its own SHA-256);
+# the SHA-256 of SHA256SUMS.txt itself is given in the delivery report.
+#
+# Public copy vs source export original (STAGE3-ROUND2-CODE-CONTEXT.md, NOT published, NOT modified, NOT deleted):
+#   Source export original: 204429 bytes / 3612 lines / SHA-256 6a68c99c24da5aee3dcc23a03a30494638acb6d724ccd88635e59b9d36f0f286
+#   Public copy           : 204408 bytes / 3612 lines / SHA-256 d3696ce401d7fa131f410a736d99e60ea3c6f0ccff2b530f85d5b29107f20d3a
+#   Difference (exactly 1 placeholder replacement, line 4 only):
+#     line 4 ("代码位置") originally contained a local Windows absolute path with a user name;
+#     in the public copy that path string alone was replaced with the placeholder <LOCAL_REPO_DIR>
+#     (same placeholder style as the round 1 public mirror). File size change: -21 bytes (204429 -> 204408).
+#     Line count is unchanged (3612). Evidence code blocks, line numbers, anchors, all other text and bytes are unchanged.
+#
+d3696ce401d7fa131f410a736d99e60ea3c6f0ccff2b530f85d5b29107f20d3a  audit/rounds/2026-12-25-stage3-s01-s05-round2/CODE-CONTEXT.md
+097f1c25347d4220d67e8651bf411cdcaee99591d9d9bc008226ec3158d01f75  audit/rounds/2026-12-25-stage3-s01-s05-round2/OPEN-ISSUES.md
+a43b02e36392f7e6df3d0ceac65b3364c139e85786db0d556bfff847aad4b19d  audit/LATEST.md
+344ff337d7293dfd1220f9079cd4c00530e834f19fc0ac755fee80595c81ac39  audit/round-index.md
